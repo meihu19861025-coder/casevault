@@ -4,27 +4,11 @@ import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router-dom'
 import { api, ApiError, setOnUnauthorized } from './api/client'
 import { Layout } from './components/Layout'
 import { PasscodeGate } from './components/PasscodeGate'
+import { PatientsPage } from './pages/PatientsPage'
 import { StudiesPage } from './pages/StudiesPage'
 import { StudySchemaPage } from './pages/StudySchemaPage'
 
 type AuthState = 'checking' | 'authenticated' | 'locked' | 'error'
-
-function PatientsPlaceholder() {
-  return (
-    <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-xs">
-      <h1 className="text-xl font-semibold text-slate-900">病例与访视管理</h1>
-      <p className="mt-2 text-sm text-slate-500">
-        病例录入与导出视图即将接入。
-      </p>
-      <Link
-        to="/"
-        className="mt-4 inline-flex rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-      >
-        返回课题列表
-      </Link>
-    </div>
-  )
-}
 
 function VisitPlaceholder() {
   return (
@@ -153,7 +137,7 @@ export default function App() {
       <Routes>
         <Route element={<Layout />}>
           <Route path="/" element={<StudiesPage />} />
-          <Route path="/studies/:studyId/patients" element={<PatientsPlaceholder />} />
+          <Route path="/studies/:studyId/patients" element={<PatientsPage />} />
           <Route path="/studies/:studyId/schema" element={<StudySchemaPage />} />
           <Route path="/visits/:visitId" element={<VisitPlaceholder />} />
           <Route path="/settings" element={<SettingsPlaceholder />} />
