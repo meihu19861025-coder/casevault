@@ -72,6 +72,7 @@ export function ImageViewer({
   const [zoom, setZoom] = useState(1)
   const [rotation, setRotation] = useState(0)
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 })
+  const [isInteracting, setIsInteracting] = useState(false)
   const [showRawResponse, setShowRawResponse] = useState(false)
   const [confirmDeleteId, setConfirmDeleteId] = useState<number | null>(null)
   const [deletingId, setDeletingId] = useState<number | null>(null)
@@ -109,6 +110,7 @@ export function ImageViewer({
     zoomRef.current = 1
     setRotation(0)
     setPan({ x: 0, y: 0 })
+    setIsInteracting(false)
     setShowRawResponse(false)
     setConfirmDeleteId(null)
     setActionError('')
@@ -244,14 +246,17 @@ export function ImageViewer({
       const [p1, p2] = Array.from(activePointersRef.current.values())
       const distance = Math.hypot(p2.x - p1.x, p2.y - p1.y)
       pinchStartRef.current = { distance, zoom: zoomRef.current }
+      setIsInteracting(true)
       return
     }
 
     if (activePointersRef.current.size > 2 || zoomRef.current <= 1) {
       panStartRef.current = null
+      setIsInteracting(false)
       return
     }
 
+    setIsInteracting(true)
     panStartRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -275,6 +280,7 @@ export function ImageViewer({
       if (!pinchStartRef.current) {
         panStartRef.current = null
         pinchStartRef.current = { distance: currentDist, zoom: zoomRef.current }
+        setIsInteracting(true)
         return
       }
       if (pinchStartRef.current.distance > 0) {
@@ -300,6 +306,9 @@ export function ImageViewer({
     }
     if (panStartRef.current?.pointerId === event.pointerId) {
       panStartRef.current = null
+    }
+    if (!pinchStartRef.current && !panStartRef.current) {
+      setIsInteracting(false)
     }
     try {
       if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
@@ -364,6 +373,7 @@ export function ImageViewer({
               type="button"
               onClick={handleZoomReset}
               className="min-w-[46px] rounded-md px-1.5 py-0.5 text-center text-xs font-medium tabular-nums text-slate-700 transition hover:bg-slate-100"
+              aria-label="重置缩放为 100%"
               title="重置缩放为 100%"
             >
               {Math.round(zoom * 100)}%
@@ -530,7 +540,9 @@ export function ImageViewer({
           src={active.url}
           alt={active.original_filename || `图 ${activeIndex + 1}`}
           draggable={false}
-          className="max-h-full max-w-full object-contain transition-transform duration-150 select-none"
+          className={`max-h-full max-w-full object-contain select-none ${
+            isInteracting ? '' : 'transition-transform duration-150'
+          }`}
           style={{
             transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom}) rotate(${rotation}deg)`,
           }}

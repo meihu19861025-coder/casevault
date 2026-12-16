@@ -37,7 +37,10 @@ interface RectShape {
 
 type RedactionAction =
   | ({ type: 'rect' } & RectShape)
-  | { type: 'brush'; points: Point[]; lineWidth: number }
+  | { type: 'brush'; points: Point[]; lineWidthRatio: number }
+
+const MAX_CANVAS_EDGE = 3072
+const MAX_CANVAS_AREA = 12_000_000
 
 const BRUSH_SIZES: Array<{ label: string; value: number }> = [
   { label: '细', value: 18 },
@@ -45,10 +48,31 @@ const BRUSH_SIZES: Array<{ label: string; value: number }> = [
   { label: '粗', value: 54 },
 ]
 
+function computeTargetDimensions(
+  naturalWidth: number,
+  naturalHeight: number,
+): { width: number; height: number } {
+  if (naturalWidth <= 0 || naturalHeight <= 0) {
+    return { width: 0, height: 0 }
+  }
+  const maxEdge = Math.max(naturalWidth, naturalHeight)
+  const edgeScale = maxEdge > MAX_CANVAS_EDGE ? MAX_CANVAS_EDGE / maxEdge : 1
+  const area = naturalWidth * naturalHeight
+  const areaScale = area > MAX_CANVAS_AREA ? Math.sqrt(MAX_CANVAS_AREA / area) : 1
+  const scale = Math.min(1, edgeScale, areaScale)
+  return {
+    width: Math.max(1, Math.floor(naturalWidth * scale)),
+    height: Math.max(1, Math.floor(naturalHeight * scale)),
+  }
+}
+
 function drawRedactionActions(
   ctx: CanvasRenderingContext2D,
   actions: RedactionAction[],
+  canvasWidth: number,
+  canvasHeight: number,
 ): void {
+  const maxEdge = Math.max(canvasWidth, canvasHeight)
   ctx.save()
   ctx.fillStyle = '#000000'
   ctx.strokeStyle = '#000000'
@@ -57,7 +81,12 @@ function drawRedactionActions(
 
   for (const action of actions) {
     if (action.type === 'rect') {
-      ctx.fillRect(action.x, action.y, action.width, action.height)
+      ctx.fillRect(
+        action.x * canvasWidth,
+        action.y * canvasHeight,
+        action.width * canvasWidth,
+        action.height * canvasHeight,
+      )
       continue
     }
 
@@ -65,12 +94,14 @@ function drawRedactionActions(
       continue
     }
 
+    const lineWidth = Math.max(1, action.lineWidthRatio * maxEdge)
+
     if (action.points.length === 1) {
       ctx.beginPath()
       ctx.arc(
-        action.points[0].x,
-        action.points[0].y,
-        action.lineWidth / 2,
+        action.points[0].x * canvasWidth,
+        action.points[0].y * canvasHeight,
+        lineWidth / 2,
         0,
         Math.PI * 2,
       )
@@ -78,11 +109,11 @@ function drawRedactionActions(
       continue
     }
 
-    ctx.lineWidth = action.lineWidth
+    ctx.lineWidth = lineWidth
     ctx.beginPath()
-    ctx.moveTo(action.points[0].x, action.points[0].y)
+    ctx.moveTo(action.points[0].x * canvasWidth, action.points[0].y * canvasHeight)
     for (let i = 1; i < action.points.length; i += 1) {
-      ctx.lineTo(action.points[i].x, action.points[i].y)
+      ctx.lineTo(action.points[i].x * canvasWidth, action.points[i].y * canvasHeight)
     }
     ctx.stroke()
   }
@@ -116,39 +147,48 @@ async function renderFileBlob(
   }
 
   const img = await loadImageFromFile(file)
-  const width = img.naturalWidth || img.width
-  const height = img.naturalHeight || img.height
+  const naturalWidth = img.naturalWidth || img.width
+  const naturalHeight = img.naturalHeight || img.height
+  const { width, height } = computeTargetDimensions(naturalWidth, naturalHeight)
   if (width <= 0 || height <= 0) {
     throw new Error(`图片尺寸无效：${file.name}`)
   }
 
-  const canvas = document.createElement('canvas')
-  canvas.width = width
-  canvas.height = height
-  const ctx = canvas.getContext('2d')
+  const offscreen = document.createElement('canvas')
+  offscreen.width = width
+  offscreen.height = height
+  const ctx = offscreen.getContext('2d')
   if (!ctx) {
+    offscreen.width = 0
+    offscreen.height = 0
     throw new Error('浏览器不支持 Canvas 绘图，无法完成脱敏处理')
   }
 
-  // Fill white base so transparent PNGs do not turn black on JPEG export
-  ctx.fillStyle = '#ffffff'
-  ctx.fillRect(0, 0, width, height)
-  ctx.drawImage(img, 0, 0, width, height)
-  drawRedactionActions(ctx, actions)
+  let blob: Blob
+  try {
+    // Fill white base so transparent PNGs do not turn black on JPEG export
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, width, height)
+    ctx.drawImage(img, 0, 0, width, height)
+    drawRedactionActions(ctx, actions, width, height)
 
-  const blob = await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob(
-      (result) => {
-        if (result) {
-          resolve(result)
-        } else {
-          reject(new Error(`导出脱敏图片失败：${file.name}`))
-        }
-      },
-      'image/jpeg',
-      0.9,
-    )
-  })
+    blob = await new Promise<Blob>((resolve, reject) => {
+      offscreen.toBlob(
+        (result) => {
+          if (result) {
+            resolve(result)
+          } else {
+            reject(new Error(`导出脱敏图片失败：${file.name}`))
+          }
+        },
+        'image/jpeg',
+        0.9,
+      )
+    })
+  } finally {
+    offscreen.width = 0
+    offscreen.height = 0
+  }
 
   const dotIdx = file.name.lastIndexOf('.')
   const baseName = dotIdx > 0 ? file.name.slice(0, dotIdx) : file.name || 'image'
@@ -174,13 +214,19 @@ export function RedactionCanvas({
   const mountedRef = useRef(true)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const loadedImgRef = useRef<HTMLImageElement | null>(null)
+  const activePointerIdRef = useRef<number | null>(null)
   const dragStartRef = useRef<Point | null>(null)
   const previewRectRef = useRef<RectShape | null>(null)
-  const activeStrokeRef = useRef<{ points: Point[]; lineWidth: number } | null>(null)
+  const activeStrokeRef = useRef<{ points: Point[]; lineWidthRatio: number } | null>(null)
 
   const safeIndex = files.length > 0 ? Math.min(currentIndex, files.length - 1) : 0
   const activeFile = files[safeIndex] ?? null
   const currentActions = actionsByIdx[safeIndex] ?? []
+
+  const actionsByIdxRef = useRef(actionsByIdx)
+  actionsByIdxRef.current = actionsByIdx
+  const safeIndexRef = useRef(safeIndex)
+  safeIndexRef.current = safeIndex
 
   useEffect(() => {
     mountedRef.current = true
@@ -190,6 +236,7 @@ export function RedactionCanvas({
   }, [])
 
   const resetActiveGesture = useCallback(() => {
+    activePointerIdRef.current = null
     dragStartRef.current = null
     previewRectRef.current = null
     activeStrokeRef.current = null
@@ -213,56 +260,71 @@ export function RedactionCanvas({
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [uploading, onCancel])
 
-  const redrawCanvas = useCallback(
-    (overrideActions?: RedactionAction[]) => {
-      const canvas = canvasRef.current
-      const img = loadedImgRef.current
-      if (!canvas || !img) {
-        return
-      }
+  const redrawCanvas = useCallback((overrideActions?: RedactionAction[]) => {
+    const canvas = canvasRef.current
+    const img = loadedImgRef.current
+    if (!canvas || !img) {
+      return
+    }
 
-      const width = img.naturalWidth || img.width
-      const height = img.naturalHeight || img.height
-      if (canvas.width !== width || canvas.height !== height) {
-        canvas.width = width
-        canvas.height = height
-      }
+    const naturalWidth = img.naturalWidth || img.width
+    const naturalHeight = img.naturalHeight || img.height
+    const { width, height } = computeTargetDimensions(naturalWidth, naturalHeight)
+    if (width <= 0 || height <= 0) {
+      return
+    }
 
-      const ctx = canvas.getContext('2d')
-      if (!ctx) {
-        return
-      }
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width
+      canvas.height = height
+    }
 
-      ctx.clearRect(0, 0, canvas.width, canvas.height)
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+    const ctx = canvas.getContext('2d')
+    if (!ctx) {
+      return
+    }
 
-      const actions = overrideActions ?? actionsByIdx[safeIndex] ?? []
-      drawRedactionActions(ctx, actions)
+    ctx.clearRect(0, 0, canvas.width, canvas.height)
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
 
-      if (activeStrokeRef.current) {
-        drawRedactionActions(ctx, [
+    const actions =
+      overrideActions ?? actionsByIdxRef.current[safeIndexRef.current] ?? []
+    drawRedactionActions(ctx, actions, canvas.width, canvas.height)
+
+    if (activeStrokeRef.current) {
+      drawRedactionActions(
+        ctx,
+        [
           {
             type: 'brush',
             points: activeStrokeRef.current.points,
-            lineWidth: activeStrokeRef.current.lineWidth,
+            lineWidthRatio: activeStrokeRef.current.lineWidthRatio,
           },
-        ])
-      }
+        ],
+        canvas.width,
+        canvas.height,
+      )
+    }
 
-      if (previewRectRef.current) {
-        const rect = previewRectRef.current
-        ctx.save()
-        ctx.fillStyle = '#000000'
-        ctx.fillRect(rect.x, rect.y, rect.width, rect.height)
-        ctx.strokeStyle = '#14b8a6'
-        ctx.lineWidth = Math.max(2, Math.round(Math.max(canvas.width, canvas.height) / 400))
-        ctx.setLineDash([8, 6])
-        ctx.strokeRect(rect.x, rect.y, rect.width, rect.height)
-        ctx.restore()
-      }
-    },
-    [actionsByIdx, safeIndex],
-  )
+    if (previewRectRef.current) {
+      const rect = previewRectRef.current
+      const rx = rect.x * canvas.width
+      const ry = rect.y * canvas.height
+      const rw = rect.width * canvas.width
+      const rh = rect.height * canvas.height
+      ctx.save()
+      ctx.fillStyle = '#000000'
+      ctx.fillRect(rx, ry, rw, rh)
+      ctx.strokeStyle = '#14b8a6'
+      ctx.lineWidth = Math.max(2, Math.round(Math.max(canvas.width, canvas.height) / 400))
+      ctx.setLineDash([8, 6])
+      ctx.strokeRect(rx, ry, rw, rh)
+      ctx.restore()
+    }
+  }, [])
+
+  const redrawRef = useRef(redrawCanvas)
+  redrawRef.current = redrawCanvas
 
   useEffect(() => {
     resetActiveGesture()
@@ -275,22 +337,32 @@ export function RedactionCanvas({
     }
 
     let cancelled = false
+    let revoked = false
     const objectUrl = URL.createObjectURL(activeFile)
+    const revokePreviewUrl = () => {
+      if (!revoked) {
+        revoked = true
+        URL.revokeObjectURL(objectUrl)
+      }
+    }
+
     const img = new Image()
     loadedImgRef.current = null
     setImageLoading(true)
     setImageLoadError('')
 
     img.onload = () => {
+      revokePreviewUrl()
       if (cancelled || !mountedRef.current) {
         return
       }
       loadedImgRef.current = img
       setImageLoading(false)
-      redrawCanvas()
+      redrawRef.current()
     }
 
     img.onerror = () => {
+      revokePreviewUrl()
       if (cancelled || !mountedRef.current) {
         return
       }
@@ -303,15 +375,15 @@ export function RedactionCanvas({
 
     return () => {
       cancelled = true
-      URL.revokeObjectURL(objectUrl)
+      revokePreviewUrl()
     }
-  }, [activeFile, resetActiveGesture, redrawCanvas])
+  }, [activeFile, resetActiveGesture])
 
   useEffect(() => {
     if (loadedImgRef.current) {
       redrawCanvas()
     }
-  }, [redrawCanvas])
+  }, [actionsByIdx, safeIndex, redrawCanvas])
 
   const getCanvasPoint = (event: ReactPointerEvent<HTMLCanvasElement>): Point | null => {
     const canvas = canvasRef.current
@@ -322,16 +394,19 @@ export function RedactionCanvas({
     if (rect.width <= 0 || rect.height <= 0) {
       return null
     }
-    const rawX = ((event.clientX - rect.left) / rect.width) * canvas.width
-    const rawY = ((event.clientY - rect.top) / rect.height) * canvas.height
+    const normX = (event.clientX - rect.left) / rect.width
+    const normY = (event.clientY - rect.top) / rect.height
     return {
-      x: Math.max(0, Math.min(canvas.width, rawX)),
-      y: Math.max(0, Math.min(canvas.height, rawY)),
+      x: Math.max(0, Math.min(1, normX)),
+      y: Math.max(0, Math.min(1, normY)),
     }
   }
 
   const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (uploading || imageLoading || imageLoadError || !loadedImgRef.current) {
+      return
+    }
+    if (activePointerIdRef.current !== null) {
       return
     }
     if (event.pointerType === 'mouse' && event.button !== 0) {
@@ -344,6 +419,7 @@ export function RedactionCanvas({
     }
 
     event.preventDefault()
+    activePointerIdRef.current = event.pointerId
     try {
       event.currentTarget.setPointerCapture(event.pointerId)
     } catch {
@@ -355,24 +431,25 @@ export function RedactionCanvas({
       previewRectRef.current = { x: point.x, y: point.y, width: 0, height: 0 }
       activeStrokeRef.current = null
     } else {
-      const scaleFactor = Math.max(canvas.width, canvas.height) / 1000
-      const lineWidth = Math.max(6, Math.round(brushPreset * scaleFactor))
+      const maxEdge = Math.max(canvas.width, canvas.height)
+      const lineWidthRatio = maxEdge > 0 ? Math.max(6 / maxEdge, brushPreset / 1000) : brushPreset / 1000
       dragStartRef.current = null
       previewRectRef.current = null
       activeStrokeRef.current = {
         points: [point],
-        lineWidth,
+        lineWidthRatio,
       }
       redrawCanvas()
     }
   }
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    if (uploading) {
+    if (uploading || event.pointerId !== activePointerIdRef.current) {
       return
     }
     const point = getCanvasPoint(event)
-    if (!point) {
+    const canvas = canvasRef.current
+    if (!point || !canvas) {
       return
     }
 
@@ -388,7 +465,10 @@ export function RedactionCanvas({
     } else if (tool === 'brush' && activeStrokeRef.current) {
       const points = activeStrokeRef.current.points
       const last = points[points.length - 1]
-      if (!last || Math.hypot(point.x - last.x, point.y - last.y) >= 1) {
+      if (
+        !last ||
+        Math.hypot((point.x - last.x) * canvas.width, (point.y - last.y) * canvas.height) >= 1
+      ) {
         points.push(point)
         redrawCanvas()
       }
@@ -406,9 +486,12 @@ export function RedactionCanvas({
   }
 
   const handlePointerUp = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    releaseCaptureIfNeeded(event)
+    if (event.pointerId !== activePointerIdRef.current) {
+      return
+    }
 
     let committedAction: RedactionAction | null = null
+    const canvas = canvasRef.current
 
     if (tool === 'rect' && dragStartRef.current) {
       const endPoint = getCanvasPoint(event)
@@ -422,7 +505,12 @@ export function RedactionCanvas({
           }
         : previewRectRef.current
 
-      if (finalRect && finalRect.width >= 2 && finalRect.height >= 2) {
+      if (
+        finalRect &&
+        canvas &&
+        finalRect.width * canvas.width >= 2 &&
+        finalRect.height * canvas.height >= 2
+      ) {
         committedAction = { type: 'rect', ...finalRect }
       }
     } else if (tool === 'brush' && activeStrokeRef.current) {
@@ -430,12 +518,13 @@ export function RedactionCanvas({
         committedAction = {
           type: 'brush',
           points: [...activeStrokeRef.current.points],
-          lineWidth: activeStrokeRef.current.lineWidth,
+          lineWidthRatio: activeStrokeRef.current.lineWidthRatio,
         }
       }
     }
 
     resetActiveGesture()
+    releaseCaptureIfNeeded(event)
 
     if (committedAction) {
       const nextActions = [...currentActions, committedAction]
@@ -450,8 +539,11 @@ export function RedactionCanvas({
   }
 
   const handlePointerCancel = (event: ReactPointerEvent<HTMLCanvasElement>) => {
-    releaseCaptureIfNeeded(event)
+    if (event.pointerId !== activePointerIdRef.current) {
+      return
+    }
     resetActiveGesture()
+    releaseCaptureIfNeeded(event)
     redrawCanvas()
   }
 
@@ -610,10 +702,12 @@ export function RedactionCanvas({
 
         <canvas
           ref={canvasRef}
+          aria-label="隐私涂黑画板"
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
           onPointerCancel={handlePointerCancel}
+          onLostPointerCapture={handlePointerCancel}
           className={`max-h-full max-w-full touch-none select-none rounded-lg bg-slate-900 shadow-2xl ${
             imageLoading || imageLoadError ? 'hidden' : 'block'
           } ${uploading ? 'cursor-wait opacity-80' : 'cursor-crosshair'}`}
@@ -733,7 +827,7 @@ export function RedactionCanvas({
             <button
               type="button"
               onClick={() => void handleConfirm()}
-              disabled={uploading || Boolean(imageLoadError)}
+              disabled={uploading || imageLoading || Boolean(imageLoadError)}
               className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {uploading ? (
