@@ -21,7 +21,7 @@ SYSTEM_PROMPT = (
     '"confidence": "high|medium|low", "evidence": "图片中的原始文本依据"}]}'
 )
 
-_CODE_FENCE_RE = re.compile(r"^\s*```(?:[a-zA-Z0-9_-]+)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL)
+_CODE_FENCE_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)```", re.IGNORECASE)
 _VISION_ERROR_KEYWORDS = ("image", "vision", "multimodal", "image_url")
 
 
@@ -94,7 +94,7 @@ def build_user_prompt(fields: Iterable[Any]) -> str:
         field_type = str(_field_attr(field, "type", "field_type") or "text").strip()
         unit = str(_field_attr(field, "unit") or "").strip()
         options_text = _format_options(_field_attr(field, "options"))
-        hint = str(_field_attr(field, "hint") or "").strip()
+        hint = str(_field_attr(field, "ai_hint", "hint") or "").strip()
 
         parts = [f"- field_key: {field_key}", f"名称: {label}", f"类型: {field_type}"]
         if unit:
@@ -115,11 +115,17 @@ def build_user_prompt(fields: Iterable[Any]) -> str:
 
 
 def _strip_json_fences(text: str) -> str:
-    """Remove outer Markdown code fences around JSON content if present."""
-    stripped = text.strip()
-    match = _CODE_FENCE_RE.match(stripped)
+    """Extract JSON content from Markdown fences or surrounding explanatory prose."""
+    stripped = (text or "").strip()
+    match = _CODE_FENCE_RE.search(stripped)
     if match:
         return match.group(1).strip()
+    if stripped.startswith("["):
+        return stripped
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        return stripped[start : end + 1].strip()
     return stripped
 
 
@@ -159,11 +165,23 @@ def parse_ai_json_response(raw_text: str) -> list[dict[str, Any]]:
     try:
         parsed = json.loads(cleaned)
     except json.JSONDecodeError as exc:
-        raise AIExtractionError(
-            f"模型返回内容不是合法的 JSON：{exc.msg}",
-            http_status=502,
-            raw_response=raw_text,
-        ) from exc
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start != -1 and end > start:
+            try:
+                parsed = json.loads(cleaned[start : end + 1])
+            except json.JSONDecodeError as inner_exc:
+                raise AIExtractionError(
+                    f"模型返回内容不是合法的 JSON：{inner_exc.msg}",
+                    http_status=502,
+                    raw_response=raw_text,
+                ) from inner_exc
+        else:
+            raise AIExtractionError(
+                f"模型返回内容不是合法的 JSON：{exc.msg}",
+                http_status=502,
+                raw_response=raw_text,
+            ) from exc
 
     if isinstance(parsed, dict):
         if "fields" in parsed:

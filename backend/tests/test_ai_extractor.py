@@ -59,10 +59,34 @@ def test_parse_ai_json_response_flat_dict_fallback() -> None:
 
 
 def test_parse_ai_json_response_non_json_raises_502() -> None:
+    raw = "这是一段非JSON说明文字 {broken"
     with pytest.raises(AIExtractionError) as exc_info:
-        parse_ai_json_response("这是一段非JSON说明文字")
+        parse_ai_json_response(raw)
     assert exc_info.value.http_status == 502
     assert "JSON" in exc_info.value.user_message
+    assert exc_info.value.raw_response == raw
+
+
+def test_parse_ai_json_response_strips_prose_around_fenced_json() -> None:
+    raw = (
+        "提取结果如下：\n"
+        "```JSON\n"
+        '{"fields": [{"field_key": "alt", "value": 45, "confidence": "high", "evidence": "ALT 45"}]}\n'
+        "```\n"
+        "以上信息仅供核对。"
+    )
+    items = parse_ai_json_response(raw)
+    assert items == [
+        {"field_key": "alt", "value": 45, "confidence": "high", "evidence": "ALT 45"}
+    ]
+
+
+def test_parse_ai_json_response_strips_prose_around_unfenced_json() -> None:
+    raw = '结果：{"fields": [{"field_key": "ast", "value": 38, "confidence": "medium", "evidence": "AST 38"}]} 请查收。'
+    items = parse_ai_json_response(raw)
+    assert items == [
+        {"field_key": "ast", "value": 38, "confidence": "medium", "evidence": "AST 38"}
+    ]
 
 
 def test_build_user_prompt_formats_field_metadata() -> None:
@@ -74,7 +98,7 @@ def test_build_user_prompt_formats_field_metadata() -> None:
                 "type": "number",
                 "unit": "U/L",
                 "options": None,
-                "hint": "取最新一次检验值",
+                "ai_hint": "取最新一次检验值",
             },
             {
                 "field_key": "child_pugh",
@@ -82,7 +106,7 @@ def test_build_user_prompt_formats_field_metadata() -> None:
                 "field_type": "select",
                 "unit": "",
                 "options": ["A", "B", "C"],
-                "hint": "",
+                "hint": "优先采用出院记录中的分级",
             },
         ]
     )
@@ -93,6 +117,7 @@ def test_build_user_prompt_formats_field_metadata() -> None:
     assert "取最新一次检验值" in prompt
     assert "child_pugh" in prompt
     assert "A" in prompt
+    assert "优先采用出院记录中的分级" in prompt
 
 
 def test_extract_from_image_success_verifies_request_and_returns_parsed_items() -> None:
