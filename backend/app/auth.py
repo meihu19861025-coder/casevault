@@ -52,14 +52,16 @@ def get_or_create_auth_secret(conn: sqlite3.Connection) -> str:
         """
         INSERT INTO app_settings (key, value, updated_at)
         VALUES (?, ?, datetime('now', 'localtime'))
-        ON CONFLICT(key) DO UPDATE SET
-            value = excluded.value,
-            updated_at = datetime('now', 'localtime')
+        ON CONFLICT(key) DO NOTHING
         """,
         (_AUTH_SECRET_KEY, secret),
     )
     conn.commit()
-    return secret
+    row = conn.execute(
+        "SELECT value FROM app_settings WHERE key = ?",
+        (_AUTH_SECRET_KEY,),
+    ).fetchone()
+    return str(row["value"]).strip() if row is not None else secret
 
 
 def verify_access_request(request: Request) -> bool:

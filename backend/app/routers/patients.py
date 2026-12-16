@@ -7,6 +7,8 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query
 
 from app.db import get_connection
+from app.routers.images import serialize_image
+from app.routers.studies import serialize_field
 from app.schemas import PatientCreate, PatientUpdate, VisitCreate, VisitUpdate
 from app.services.image_store import delete_visit_uploads
 
@@ -30,18 +32,6 @@ def _parse_visit_template(raw: str | None) -> list[str]:
             seen.add(name)
             names.append(name)
     return names or ["基线"]
-
-
-def _parse_json_list(raw: str | None) -> list[str]:
-    if not raw:
-        return []
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
-    if not isinstance(parsed, list):
-        return []
-    return [str(item) for item in parsed if item is not None]
 
 
 def _serialize_visit(row: sqlite3.Row) -> dict[str, Any]:
@@ -144,7 +134,7 @@ def create_patient(study_id: int, body: PatientCreate) -> dict[str, Any]:
 
         visit_names = _parse_visit_template(study["visit_template"])
         try:
-            if body.enrolled_at:
+            if body.enrolled_at and body.enrolled_at.strip():
                 cur = conn.execute(
                     """
                     INSERT INTO patients (study_id, case_code, note, enrolled_at)
@@ -203,7 +193,7 @@ def update_patient(patient_id: int, body: PatientUpdate) -> dict[str, Any]:
         note = body.note.strip() if body.note is not None else str(existing["note"])
         enrolled_at = (
             body.enrolled_at.strip()
-            if body.enrolled_at is not None
+            if body.enrolled_at is not None and body.enrolled_at.strip()
             else str(existing["enrolled_at"])
         )
 
@@ -280,7 +270,7 @@ def create_visit(patient_id: int, body: VisitCreate) -> dict[str, Any]:
             ).fetchone()
             sort_order = int(max_row["max_order"]) + 1
 
-        if body.visit_date:
+        if body.visit_date and body.visit_date.strip():
             cur = conn.execute(
                 """
                 INSERT INTO visits (patient_id, visit_name, visit_date, sort_order)
@@ -366,37 +356,8 @@ def get_visit_detail(visit_id: int) -> dict[str, Any]:
             "note": str(visit_row["note"]),
             "enrolled_at": str(visit_row["enrolled_at"]),
         },
-        "fields": [
-            {
-                "id": int(f["id"]),
-                "study_id": int(f["study_id"]),
-                "section": str(f["section"]),
-                "field_key": str(f["field_key"]),
-                "label": str(f["label"]),
-                "field_type": str(f["field_type"]),
-                "unit": str(f["unit"]),
-                "options": _parse_json_list(f["options"]),
-                "ai_hint": str(f["ai_hint"]),
-                "sort_order": int(f["sort_order"]),
-                "is_active": bool(f["is_active"]),
-                "created_at": str(f["created_at"]),
-            }
-            for f in field_rows
-        ],
-        "images": [
-            {
-                "id": int(im["id"]),
-                "visit_id": int(im["visit_id"]),
-                "url": f"/api/images/{int(im['id'])}/file",
-                "original_filename": str(im["original_filename"]),
-                "is_redacted": bool(im["is_redacted"]),
-                "ocr_status": str(im["ocr_status"]),
-                "ocr_error": str(im["ocr_error"]),
-                "raw_ai_response": str(im["raw_ai_response"]),
-                "created_at": str(im["created_at"]),
-            }
-            for im in image_rows
-        ],
+        "fields": [serialize_field(f) for f in field_rows],
+        "images": [serialize_image(im) for im in image_rows],
         "values": {
             str(int(v["field_id"])): {
                 "field_id": int(v["field_id"]),
@@ -430,7 +391,9 @@ def update_visit(visit_id: int, body: VisitUpdate) -> dict[str, Any]:
         if not visit_name:
             raise HTTPException(status_code=400, detail="访视名称不能为空")
         visit_date = (
-            body.visit_date.strip() if body.visit_date is not None else str(existing["visit_date"])
+            body.visit_date.strip()
+            if body.visit_date is not None and body.visit_date.strip()
+            else str(existing["visit_date"])
         )
         sort_order = body.sort_order if body.sort_order is not None else int(existing["sort_order"])
         status = body.status if body.status is not None else str(existing["status"])

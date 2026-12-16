@@ -72,6 +72,8 @@ def extract_visit_images(visit_id: int, body: ExtractRequest | None = None) -> d
                     """,
                     [visit_id, *requested_ids],
                 ).fetchall()
+                if not target_images:
+                    raise HTTPException(status_code=404, detail="未找到指定的病历图片")
         else:
             target_images = conn.execute(
                 """
@@ -83,6 +85,7 @@ def extract_visit_images(visit_id: int, body: ExtractRequest | None = None) -> d
                 (visit_id,),
             ).fetchall()
 
+        processed = 0
         succeeded = 0
         failed = 0
         total_filled = 0
@@ -92,12 +95,26 @@ def extract_visit_images(visit_id: int, body: ExtractRequest | None = None) -> d
 
         for img in target_images:
             image_id = int(img["id"])
-            conn.execute(
-                "UPDATE visit_images SET ocr_status = 'processing', ocr_error = '' WHERE id = ?",
-                (image_id,),
+            claimed = conn.execute(
+                """
+                UPDATE visit_images
+                SET ocr_status = 'processing', ocr_error = ''
+                WHERE id = ? AND visit_id = ? AND ocr_status != 'processing'
+                """,
+                (image_id, visit_id),
             )
             conn.commit()
+            if claimed.rowcount != 1:
+                results.append(
+                    {
+                        "image_id": image_id,
+                        "status": "skipped",
+                        "reason": "already_processing",
+                    }
+                )
+                continue
 
+            processed += 1
             try:
                 data_url = image_file_to_data_url(str(img["file_path"]))
                 raw_text, parsed_items = extract_from_image(
@@ -134,6 +151,7 @@ def extract_visit_images(visit_id: int, body: ExtractRequest | None = None) -> d
                     }
                 )
             except AIExtractionError as exc:
+                conn.rollback()
                 conn.execute(
                     """
                     UPDATE visit_images
@@ -151,7 +169,8 @@ def extract_visit_images(visit_id: int, body: ExtractRequest | None = None) -> d
                         "error": exc.user_message,
                     }
                 )
-            except ImageValidationError as exc:
+            except (ImageValidationError, ValueError) as exc:
+                conn.rollback()
                 conn.execute(
                     """
                     UPDATE visit_images
@@ -167,6 +186,26 @@ def extract_visit_images(visit_id: int, body: ExtractRequest | None = None) -> d
                         "image_id": image_id,
                         "status": "failed",
                         "error": str(exc),
+                    }
+                )
+            except Exception as exc:
+                conn.rollback()
+                err_msg = f"提取处理失败：{exc}"
+                conn.execute(
+                    """
+                    UPDATE visit_images
+                    SET ocr_status = 'failed', ocr_error = ?
+                    WHERE id = ?
+                    """,
+                    (err_msg, image_id),
+                )
+                conn.commit()
+                failed += 1
+                results.append(
+                    {
+                        "image_id": image_id,
+                        "status": "failed",
+                        "error": err_msg,
                     }
                 )
 
@@ -191,7 +230,7 @@ def extract_visit_images(visit_id: int, body: ExtractRequest | None = None) -> d
     return {
         "visit_id": visit_id,
         "visit_status": current_status,
-        "processed": len(target_images),
+        "processed": processed,
         "succeeded": succeeded,
         "failed": failed,
         "filled": total_filled,

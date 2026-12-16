@@ -38,7 +38,8 @@ def _parse_json_list(raw: str | None, default: list[str] | None = None) -> list[
     return [str(x) for x in parsed]
 
 
-def _serialize_field(row: sqlite3.Row) -> dict[str, Any]:
+def serialize_field(row: sqlite3.Row) -> dict[str, Any]:
+    """Serialize a crf_fields SQLite row into the API field payload."""
     return {
         "id": int(row["id"]),
         "study_id": int(row["study_id"]),
@@ -55,31 +56,27 @@ def _serialize_field(row: sqlite3.Row) -> dict[str, Any]:
     }
 
 
-def _fetch_study_summary(conn: sqlite3.Connection, study_id: int) -> dict[str, Any] | None:
-    row = conn.execute(
-        """
-        SELECT
-            s.id,
-            s.name,
-            s.description,
-            s.visit_template,
-            s.created_at,
-            s.updated_at,
-            (SELECT COUNT(*) FROM crf_fields cf WHERE cf.study_id = s.id AND cf.is_active = 1) AS field_count,
-            (SELECT COUNT(*) FROM patients p WHERE p.study_id = s.id) AS patient_count,
-            (
-                SELECT COUNT(*)
-                FROM visits v
-                JOIN patients p ON p.id = v.patient_id
-                WHERE p.study_id = s.id AND v.status != 'verified'
-            ) AS pending_visit_count
-        FROM studies s
-        WHERE s.id = ?
-        """,
-        (study_id,),
-    ).fetchone()
-    if row is None:
-        return None
+_STUDY_SUMMARY_SELECT = """
+    SELECT
+        s.id,
+        s.name,
+        s.description,
+        s.visit_template,
+        s.created_at,
+        s.updated_at,
+        (SELECT COUNT(*) FROM crf_fields cf WHERE cf.study_id = s.id AND cf.is_active = 1) AS field_count,
+        (SELECT COUNT(*) FROM patients p WHERE p.study_id = s.id) AS patient_count,
+        (
+            SELECT COUNT(*)
+            FROM visits v
+            JOIN patients p ON p.id = v.patient_id
+            WHERE p.study_id = s.id AND v.status != 'verified'
+        ) AS pending_visit_count
+    FROM studies s
+"""
+
+
+def _serialize_study_summary(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": int(row["id"]),
         "name": str(row["name"]),
@@ -93,6 +90,14 @@ def _fetch_study_summary(conn: sqlite3.Connection, study_id: int) -> dict[str, A
     }
 
 
+def _fetch_study_summary(conn: sqlite3.Connection, study_id: int) -> dict[str, Any] | None:
+    row = conn.execute(
+        f"{_STUDY_SUMMARY_SELECT} WHERE s.id = ?",
+        (study_id,),
+    ).fetchone()
+    return _serialize_study_summary(row) if row is not None else None
+
+
 @router.get("/templates/presets")
 def get_preset_templates() -> list[dict[str, Any]]:
     """Return built-in eCRF preset templates."""
@@ -104,40 +109,9 @@ def list_studies() -> list[dict[str, Any]]:
     """List all studies with active field, patient, and pending visit counts."""
     with get_connection() as conn:
         rows = conn.execute(
-            """
-            SELECT
-                s.id,
-                s.name,
-                s.description,
-                s.visit_template,
-                s.created_at,
-                s.updated_at,
-                (SELECT COUNT(*) FROM crf_fields cf WHERE cf.study_id = s.id AND cf.is_active = 1) AS field_count,
-                (SELECT COUNT(*) FROM patients p WHERE p.study_id = s.id) AS patient_count,
-                (
-                    SELECT COUNT(*)
-                    FROM visits v
-                    JOIN patients p ON p.id = v.patient_id
-                    WHERE p.study_id = s.id AND v.status != 'verified'
-                ) AS pending_visit_count
-            FROM studies s
-            ORDER BY s.created_at DESC, s.id DESC
-            """,
+            f"{_STUDY_SUMMARY_SELECT} ORDER BY s.created_at DESC, s.id DESC",
         ).fetchall()
-    return [
-        {
-            "id": int(r["id"]),
-            "name": str(r["name"]),
-            "description": str(r["description"]),
-            "visit_template": _parse_json_list(r["visit_template"], ["基线"]),
-            "created_at": str(r["created_at"]),
-            "updated_at": str(r["updated_at"]),
-            "field_count": int(r["field_count"]),
-            "patient_count": int(r["patient_count"]),
-            "pending_visit_count": int(r["pending_visit_count"]),
-        }
-        for r in rows
-    ]
+    return [_serialize_study_summary(r) for r in rows]
 
 
 @router.post("/studies", status_code=201)
@@ -210,7 +184,7 @@ def get_study(study_id: int) -> dict[str, Any]:
             """,
             (study_id,),
         ).fetchall()
-    summary["fields"] = [_serialize_field(r) for r in field_rows]
+    summary["fields"] = [serialize_field(r) for r in field_rows]
     return summary
 
 
@@ -280,7 +254,7 @@ def list_study_fields(
             query += " AND is_active = 1"
         query += " ORDER BY sort_order ASC, id ASC"
         rows = conn.execute(query, (study_id,)).fetchall()
-    return [_serialize_field(r) for r in rows]
+    return [serialize_field(r) for r in rows]
 
 
 @router.post("/studies/{study_id}/fields", status_code=201)
@@ -330,7 +304,7 @@ def create_study_field(study_id: int, body: FieldCreate) -> dict[str, Any]:
 
         row = conn.execute("SELECT * FROM crf_fields WHERE id = ?", (cur.lastrowid,)).fetchone()
     assert row is not None
-    return _serialize_field(row)
+    return serialize_field(row)
 
 
 @router.patch("/fields/{field_id}")
@@ -391,7 +365,7 @@ def update_field(field_id: int, body: FieldUpdate) -> dict[str, Any]:
 
         row = conn.execute("SELECT * FROM crf_fields WHERE id = ?", (field_id,)).fetchone()
     assert row is not None
-    return _serialize_field(row)
+    return serialize_field(row)
 
 
 @router.put("/studies/{study_id}/fields/reorder")
@@ -412,4 +386,4 @@ def reorder_study_fields(study_id: int, body: FieldReorderRequest) -> list[dict[
             "SELECT * FROM crf_fields WHERE study_id = ? ORDER BY sort_order ASC, id ASC",
             (study_id,),
         ).fetchall()
-    return [_serialize_field(r) for r in rows]
+    return [serialize_field(r) for r in rows]

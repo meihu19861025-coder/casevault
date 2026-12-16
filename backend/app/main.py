@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+import os
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -36,9 +37,15 @@ def create_app(dist_dir: Path | None = None) -> FastAPI:
 
     # Register CORS after passcode_middleware so CORSMiddleware runs outermost
     # and handles OPTIONS preflight + CORS headers on 401 responses.
+    cors_env = os.environ.get("CASEVAULT_CORS_ORIGINS", "").strip()
+    allowed_origins = (
+        [origin.strip() for origin in cors_env.split(",") if origin.strip()]
+        if cors_env
+        else ["http://127.0.0.1:5173", "http://localhost:5173"]
+    )
     application.add_middleware(
         CORSMiddleware,
-        allow_origin_regex=".*",
+        allow_origins=allowed_origins,
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -64,9 +71,12 @@ def create_app(dist_dir: Path | None = None) -> FastAPI:
             if full_path == "api" or full_path.startswith("api/"):
                 return JSONResponse(status_code=404, content={"detail": "Not Found"})
             if full_path:
-                candidate = (static_root / full_path).resolve()
-                if candidate.is_relative_to(static_root) and candidate.is_file():
-                    return FileResponse(candidate)
+                try:
+                    candidate = (static_root / full_path).resolve()
+                    if candidate.is_relative_to(static_root) and candidate.is_file():
+                        return FileResponse(candidate)
+                except (OSError, ValueError):
+                    return JSONResponse(status_code=404, content={"detail": "Not Found"})
             if index_file.is_file():
                 return FileResponse(index_file)
             return JSONResponse(status_code=404, content={"detail": "Not Found"})

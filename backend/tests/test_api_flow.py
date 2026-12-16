@@ -429,3 +429,126 @@ def test_passcode_auth_and_api_key_masking(client: TestClient) -> None:
     assert client.get("/api/studies").status_code == 401
     authed_header = client.get("/api/studies", headers={"X-Access-Token": token})
     assert authed_header.status_code == 200
+
+
+def test_delete_cascades_upload_dirs_error_codes_and_test_ai(
+    client: TestClient,
+    temp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uploads_dir = temp_data_dir / "uploads"
+
+    # 404 checks on non-existent resources
+    assert client.get("/api/studies/9999").status_code == 404
+    assert client.patch("/api/studies/9999", json={"name": "x"}).status_code == 404
+    assert client.delete("/api/studies/9999").status_code == 404
+    assert client.patch("/api/patients/9999", json={"note": "x"}).status_code == 404
+    assert client.delete("/api/patients/9999").status_code == 404
+    assert client.get("/api/visits/9999").status_code == 404
+    assert client.patch("/api/visits/9999", json={"status": "verified"}).status_code == 404
+    assert client.delete("/api/visits/9999").status_code == 404
+    assert client.get("/api/images/9999/file").status_code == 404
+    assert client.delete("/api/images/9999").status_code == 404
+
+    # Create study + check 409 on duplicate field_key & case_code
+    study_id = client.post("/api/studies", json={"name": "清理与校验测试", "preset_id": "blank"}).json()["id"]
+    f_ok = client.post(
+        f"/api/studies/{study_id}/fields",
+        json={"field_key": "glucose", "label": "血糖", "field_type": "number"},
+    )
+    assert f_ok.status_code == 201
+    f_dup = client.post(
+        f"/api/studies/{study_id}/fields",
+        json={"field_key": "glucose", "label": "血糖重复", "field_type": "number"},
+    )
+    assert f_dup.status_code == 409
+
+    p1 = client.post(
+        f"/api/studies/{study_id}/patients",
+        json={"case_code": "DUP-01", "enrolled_at": "   "},
+    ).json()
+    assert p1["enrolled_at"] != ""
+    p_dup = client.post(f"/api/studies/{study_id}/patients", json={"case_code": "DUP-01"})
+    assert p_dup.status_code == 409
+
+    # Upload images to p1 visit and a second visit, verify DELETE /visits/{id} cleans dir
+    v1_id = p1["visits"][0]["id"]
+    v2_id = client.post(
+        f"/api/patients/{p1['id']}/visits",
+        json={"visit_name": "复诊1", "visit_date": "  "},
+    ).json()["id"]
+    assert client.post(
+        f"/api/visits/{v1_id}/images",
+        files=[("files", ("v1.jpg", _make_image_bytes(), "image/jpeg"))],
+    ).status_code == 201
+    assert client.post(
+        f"/api/visits/{v2_id}/images",
+        files=[("files", ("v2.jpg", _make_image_bytes(), "image/jpeg"))],
+    ).status_code == 201
+
+    assert (uploads_dir / str(study_id) / str(v1_id)).is_dir()
+    assert (uploads_dir / str(study_id) / str(v2_id)).is_dir()
+
+    assert client.delete(f"/api/visits/{v1_id}").status_code == 200
+    assert not (uploads_dir / str(study_id) / str(v1_id)).exists()
+    assert (uploads_dir / str(study_id) / str(v2_id)).is_dir()
+
+    # DELETE /patients/{id} cleans remaining visit upload dir
+    assert client.delete(f"/api/patients/{p1['id']}").status_code == 200
+    assert not (uploads_dir / str(study_id) / str(v2_id)).exists()
+
+    # Re-create patient + upload + extract missing image_ids -> 404 + unexpected extract error marks failed
+    p2 = client.post(f"/api/studies/{study_id}/patients", json={"case_code": "DEL-STUDY"}).json()
+    v3_id = p2["visits"][0]["id"]
+    img_id = client.post(
+        f"/api/visits/{v3_id}/images",
+        files=[("files", ("v3.jpg", _make_image_bytes(), "image/jpeg"))],
+    ).json()[0]["id"]
+    assert (uploads_dir / str(study_id)).is_dir()
+
+    client.put(
+        "/api/settings",
+        json={
+            "ai_base_url": "https://api.example.com/v1",
+            "ai_api_key": "sk-real-key-9999",
+            "ai_model_name": "gpt-4o",
+        },
+    )
+
+    assert client.post(f"/api/visits/{v3_id}/extract", json={"image_ids": [999999]}).status_code == 404
+
+    def boom_extract(**kwargs: Any) -> tuple[str, list[dict[str, Any]]]:
+        raise RuntimeError("unexpected boom")
+
+    monkeypatch.setattr("app.routers.extract.extract_from_image", boom_extract)
+    err_extract = client.post(f"/api/visits/{v3_id}/extract", json={})
+    assert err_extract.status_code == 200
+    assert err_extract.json()["failed"] == 1
+    img_after = client.get(f"/api/visits/{v3_id}").json()["images"][0]
+    assert img_after["id"] == img_id
+    assert img_after["ocr_status"] == "failed"
+    assert "unexpected boom" in img_after["ocr_error"]
+
+    # DELETE /studies/{id} cleans entire study upload directory
+    assert client.delete(f"/api/studies/{study_id}").status_code == 200
+    assert not (uploads_dir / str(study_id)).exists()
+
+    # POST /api/settings/test-ai with masked key falls back to stored real key
+    captured: dict[str, Any] = {}
+
+    def fake_test_ai_connection(*, base_url: str, api_key: str, model_name: str) -> dict[str, Any]:
+        captured["base_url"] = base_url
+        captured["api_key"] = api_key
+        captured["model_name"] = model_name
+        return {"ok": True, "latency_ms": 42, "message": "连接成功"}
+
+    monkeypatch.setattr("app.routers.system.test_ai_connection", fake_test_ai_connection)
+    test_resp = client.post(
+        "/api/settings/test-ai",
+        json={"ai_api_key": "sk-****9999"},
+    )
+    assert test_resp.status_code == 200
+    assert test_resp.json()["ok"] is True
+    assert captured["api_key"] == "sk-real-key-9999"
+    assert captured["base_url"] == "https://api.example.com/v1"
+    assert captured["model_name"] == "gpt-4o"

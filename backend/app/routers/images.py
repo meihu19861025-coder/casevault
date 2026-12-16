@@ -16,7 +16,8 @@ from app.services.image_store import (
 router = APIRouter(prefix="/api", tags=["images"])
 
 
-def _serialize_image(row: Any) -> dict[str, Any]:
+def serialize_image(row: Any) -> dict[str, Any]:
+    """Serialize a visit_images SQLite row into the API image payload."""
     img_id = int(row["id"])
     return {
         "id": img_id,
@@ -29,6 +30,14 @@ def _serialize_image(row: Any) -> dict[str, Any]:
         "raw_ai_response": str(row["raw_ai_response"]),
         "created_at": str(row["created_at"]),
     }
+
+
+def _cleanup_saved_files(saved_files: list[tuple[str, str]]) -> None:
+    for rel_path, _ in saved_files:
+        try:
+            delete_image_file(rel_path)
+        except ImageValidationError:
+            pass
 
 
 @router.post("/visits/{visit_id}/images", status_code=201)
@@ -76,12 +85,11 @@ async def upload_visit_images(
             )
             saved_files.append((relative_path, (upload.filename or "").strip()))
     except ImageValidationError as exc:
-        for rel_path, _ in saved_files:
-            try:
-                delete_image_file(rel_path)
-            except ImageValidationError:
-                pass
+        _cleanup_saved_files(saved_files)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception:
+        _cleanup_saved_files(saved_files)
+        raise
 
     inserted_ids: list[int] = []
     try:
@@ -113,14 +121,10 @@ async def upload_visit_images(
                 inserted_ids,
             ).fetchall()
     except Exception:
-        for rel_path, _ in saved_files:
-            try:
-                delete_image_file(rel_path)
-            except ImageValidationError:
-                pass
+        _cleanup_saved_files(saved_files)
         raise
 
-    return [_serialize_image(row) for row in rows]
+    return [serialize_image(row) for row in rows]
 
 
 @router.get("/images/{image_id}/file")
