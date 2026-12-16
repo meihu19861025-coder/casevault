@@ -132,10 +132,15 @@ def _open_connection() -> sqlite3.Connection:
     """Open a SQLite connection with Row factory, foreign keys, and WAL enabled."""
     paths = get_settings_paths()
     paths.data_dir.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(paths.db_path)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA journal_mode = WAL;")
+    conn = sqlite3.connect(paths.db_path, check_same_thread=False, timeout=30.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
+    except Exception:
+        conn.close()
+        raise
     return conn
 
 

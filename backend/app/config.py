@@ -21,7 +21,9 @@ class AppPaths:
 def get_settings_paths() -> AppPaths:
     """Return resolved application data paths, honoring CASEVAULT_DATA_DIR."""
     override = os.environ.get("CASEVAULT_DATA_DIR", "").strip()
-    data_dir = Path(override) if override else (PROJECT_ROOT / "data")
+    data_dir = (
+        Path(override).expanduser().resolve() if override else (PROJECT_ROOT / "data")
+    )
     uploads_dir = data_dir / "uploads"
     db_path = data_dir / "casevault.db"
     return AppPaths(data_dir=data_dir, db_path=db_path, uploads_dir=uploads_dir)

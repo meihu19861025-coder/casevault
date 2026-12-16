@@ -1,6 +1,3 @@
-import sqlite3
-
-
 def test_init_db_creates_all_tables_indexes_and_default_settings(temp_data_dir):
     from app.config import get_settings_paths
     from app.db import init_db, get_connection
@@ -8,6 +5,7 @@ def test_init_db_creates_all_tables_indexes_and_default_settings(temp_data_dir):
     init_db()
     paths = get_settings_paths()
     assert paths.db_path.exists()
+    assert paths.uploads_dir.is_dir()
 
     with get_connection() as conn:
         tables = {
@@ -41,6 +39,7 @@ def test_init_db_creates_all_tables_indexes_and_default_settings(temp_data_dir):
 
         fk_on = conn.execute("PRAGMA foreign_keys").fetchone()[0]
         assert fk_on == 1
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
 
         rows = {
             r["key"]: r["value"]
