@@ -24,6 +24,7 @@ _STATUS_LABELS = {
 
 _NEGATIVE_NUMBER_RE = re.compile(r"-\d+(?:\.\d+)?")
 _FORMULA_PREFIX_CHARS = ("=", "+", "-", "@", "\t", "\r")
+_XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _UNSAFE_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 
 _XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -36,10 +37,10 @@ _DICT_HEADERS = ["分区", "字段键名", "显示名称", "类型", "单位", "
 
 
 def _sanitize_cell(value: Any) -> str:
-    """Neutralize spreadsheet formula injection while keeping negative numbers intact."""
+    """Strip XML-illegal control chars and neutralize formula injection while keeping negative numbers."""
     if value is None:
         return ""
-    text = str(value)
+    text = _XML_ILLEGAL_RE.sub("", str(value))
     if not text:
         return ""
     if _NEGATIVE_NUMBER_RE.fullmatch(text):
@@ -67,6 +68,8 @@ def _parse_json_list(raw: str | None) -> list[str]:
         parsed = json.loads(text)
     except json.JSONDecodeError:
         return [text]
+    if parsed is None:
+        return []
     if not isinstance(parsed, list):
         return [str(parsed).strip()] if str(parsed).strip() else []
     return [str(item).strip() for item in parsed if item is not None and str(item).strip()]
@@ -106,8 +109,7 @@ def _format_field_value(field_type: str, raw_value: str | None) -> str:
         return ""
     if field_type == "multiselect":
         items = _parse_json_list(raw_value)
-        if items:
-            return _sanitize_cell("; ".join(items))
+        return _sanitize_cell("; ".join(items))
     return _sanitize_cell(raw_value)
 
 
@@ -161,11 +163,11 @@ def _build_wide_table(
             visit_names.append(vname)
 
     field_headers = [_format_field_header(f) for f in active_fields]
-    headers = ["研究编号", "备注", "入组日期"]
+    headers = [_sanitize_cell(h) for h in ("研究编号", "备注", "入组日期")]
     for vname in visit_names:
-        headers.append(f"{vname}_访视日期")
+        headers.append(_sanitize_cell(f"{vname}_访视日期"))
         for fheader in field_headers:
-            headers.append(f"{vname}_{fheader}")
+            headers.append(_sanitize_cell(f"{vname}_{fheader}"))
 
     # Visits arrive sorted by (sort_order, visit_date, id); keep the earliest per visit_name.
     visits_by_patient: dict[int, dict[str, sqlite3.Row]] = {}
@@ -212,13 +214,16 @@ def _build_long_table(
 ) -> tuple[list[str], list[list[str]]]:
     """Build long-layout headers and rows (one visit per row)."""
     headers = [
-        "研究编号",
-        "备注",
-        "入组日期",
-        "访视节点",
-        "访视日期",
-        "核对状态",
-        *(_format_field_header(f) for f in active_fields),
+        _sanitize_cell(h)
+        for h in (
+            "研究编号",
+            "备注",
+            "入组日期",
+            "访视节点",
+            "访视日期",
+            "核对状态",
+            *(_format_field_header(f) for f in active_fields),
+        )
     ]
 
     visits_by_patient: dict[int, list[sqlite3.Row]] = {}

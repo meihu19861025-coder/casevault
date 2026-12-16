@@ -508,3 +508,198 @@ def test_export_invalid_inputs_raise_value_error(temp_data_dir):
             export_study_data(conn, study_id=seeded["study_id"], layout="tall")
         with pytest.raises(ValueError, match="status"):
             export_study_data(conn, study_id=seeded["study_id"], status="unknown")
+
+
+@pytest.mark.parametrize(
+    ("raw_multiselect", "expected_export"),
+    [
+        ("[]", ""),
+        ("null", ""),
+        ("[null]", ""),
+        ('[""]', ""),
+        ("非JSON文本", "非JSON文本"),
+    ],
+)
+def test_export_multiselect_edge_values(temp_data_dir, raw_multiselect, expected_export):
+    from app.db import get_connection, init_db
+    from app.services.exporter import export_study_data
+
+    init_db()
+    with get_connection() as conn:
+        study_id = conn.execute(
+            "INSERT INTO studies (name) VALUES ('多选边界')"
+        ).lastrowid
+        fid = conn.execute(
+            """
+            INSERT INTO crf_fields (study_id, field_key, label, field_type, sort_order)
+            VALUES (?, 'tags', '标签', 'multiselect', 1)
+            """,
+            (study_id,),
+        ).lastrowid
+        pid = conn.execute(
+            "INSERT INTO patients (study_id, case_code) VALUES (?, 'P-01')",
+            (study_id,),
+        ).lastrowid
+        vid = conn.execute(
+            "INSERT INTO visits (patient_id, visit_name, visit_date) VALUES (?, '基线', '2026-01-01')",
+            (pid,),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO field_values (visit_id, field_id, value) VALUES (?, ?, ?)",
+            (vid, fid, raw_multiselect),
+        )
+        conn.commit()
+
+        xlsx_bytes, _, _ = export_study_data(conn, study_id=study_id, fmt="xlsx", layout="long")
+        csv_bytes, _, _ = export_study_data(conn, study_id=study_id, fmt="csv", layout="long")
+
+    ws = load_workbook(BytesIO(xlsx_bytes))["病例数据"]
+    row = next(ws.iter_rows(min_row=2, values_only=True))
+    assert (row[6] or "") == expected_export
+
+    csv_rows = list(csv.reader(StringIO(csv_bytes.decode("utf-8-sig"))))
+    assert csv_rows[1][6] == expected_export
+
+
+def test_export_malformed_json_options_and_visit_template(temp_data_dir):
+    from app.db import get_connection, init_db
+    from app.services.exporter import export_study_data
+
+    init_db()
+    with get_connection() as conn:
+        study_id = conn.execute(
+            "INSERT INTO studies (name, visit_template) VALUES (?, ?)",
+            ("异常JSON", "{bad-json"),
+        ).lastrowid
+        conn.execute(
+            """
+            INSERT INTO crf_fields (study_id, field_key, label, field_type, options, sort_order)
+            VALUES (?, 'opt_field', '选项', 'select', '{not-json', 1)
+            """,
+            (study_id,),
+        )
+        conn.commit()
+
+        xlsx_bytes, _, _ = export_study_data(conn, study_id=study_id, fmt="xlsx", layout="wide")
+
+    wb = load_workbook(BytesIO(xlsx_bytes))
+    assert [c.value for c in wb["病例数据"][1]] == [
+        "研究编号",
+        "备注",
+        "入组日期",
+        "基线_访视日期",
+        "基线_选项",
+    ]
+    dict_row = next(wb["数据字典"].iter_rows(min_row=2, values_only=True))
+    assert dict_row[5] == "{not-json"
+
+
+def test_export_zero_fields_study(temp_data_dir):
+    from app.db import get_connection, init_db
+    from app.services.exporter import export_study_data
+
+    init_db()
+    with get_connection() as conn:
+        study_id = conn.execute(
+            "INSERT INTO studies (name, visit_template) VALUES (?, ?)",
+            ("无字段队列", json.dumps(["基线"], ensure_ascii=False)),
+        ).lastrowid
+        pid = conn.execute(
+            "INSERT INTO patients (study_id, case_code, enrolled_at) VALUES (?, 'P-01', '2026-01-01')",
+            (study_id,),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO visits (patient_id, visit_name, visit_date, status) VALUES (?, '基线', '2026-01-02', 'verified')",
+            (pid,),
+        )
+        conn.commit()
+
+        wide_bytes, _, _ = export_study_data(conn, study_id=study_id, fmt="xlsx", layout="wide")
+        long_bytes, _, _ = export_study_data(conn, study_id=study_id, fmt="xlsx", layout="long")
+
+    wb_wide = load_workbook(BytesIO(wide_bytes))
+    assert [c.value for c in wb_wide["病例数据"][1]] == [
+        "研究编号",
+        "备注",
+        "入组日期",
+        "基线_访视日期",
+    ]
+    assert list(wb_wide["数据字典"].iter_rows(min_row=2, values_only=True)) == []
+
+    wb_long = load_workbook(BytesIO(long_bytes))
+    assert [c.value for c in wb_long["病例数据"][1]] == [
+        "研究编号",
+        "备注",
+        "入组日期",
+        "访视节点",
+        "访视日期",
+        "核对状态",
+    ]
+    long_row = next(wb_long["病例数据"].iter_rows(min_row=2, values_only=True))
+    assert list(long_row) == ["P-01", None, "2026-01-01", "基线", "2026-01-02", "已核对"]
+
+
+def test_export_formula_xml_control_chars_headers_and_filename_fallback(temp_data_dir):
+    from app.db import get_connection, init_db
+    from app.services.exporter import export_study_data
+
+    init_db()
+    with get_connection() as conn:
+        study_id = conn.execute(
+            "INSERT INTO studies (name, visit_template) VALUES (?, ?)",
+            ("///", json.dumps(["=EVIL"], ensure_ascii=False)),
+        ).lastrowid
+        f_bad_header = conn.execute(
+            "INSERT INTO crf_fields (study_id, field_key, label, field_type, sort_order) VALUES (?, 'bad', '+BAD', 'text', 1)",
+            (study_id,),
+        ).lastrowid
+        f_xml = conn.execute(
+            "INSERT INTO crf_fields (study_id, field_key, label, field_type, sort_order) VALUES (?, 'xml', '控制符', 'text', 2)",
+            (study_id,),
+        ).lastrowid
+        pid = conn.execute(
+            "INSERT INTO patients (study_id, case_code, note) VALUES (?, ?, ?)",
+            (study_id, "-1+1", "\t=1"),
+        ).lastrowid
+        vid = conn.execute(
+            "INSERT INTO visits (patient_id, visit_name, visit_date, status) VALUES (?, ?, '2026-01-01', 'verified')",
+            (pid, "=EVIL"),
+        ).lastrowid
+        conn.execute(
+            "INSERT INTO field_values (visit_id, field_id, value) VALUES (?, ?, ?)",
+            (vid, f_bad_header, "abc\x00\x0b\x1fdef"),
+        )
+        conn.execute(
+            "INSERT INTO field_values (visit_id, field_id, value) VALUES (?, ?, ?)",
+            (vid, f_xml, "\x00=1+1"),
+        )
+        conn.commit()
+
+        wide_bytes, _, wide_filename = export_study_data(
+            conn, study_id=study_id, fmt="xlsx", layout="wide"
+        )
+        long_bytes, _, long_filename = export_study_data(
+            conn, study_id=study_id, fmt="csv", layout="long"
+        )
+
+    assert wide_filename == f"study_{study_id}_wide.xlsx"
+    assert long_filename == f"study_{study_id}_long.csv"
+
+    wb = load_workbook(BytesIO(wide_bytes))
+    ws = wb["病例数据"]
+    headers = [c.value for c in ws[1]]
+    assert headers[3] == "'=EVIL_访视日期"
+    assert headers[4] == "'=EVIL_+BAD"
+
+    row = next(ws.iter_rows(min_row=2, values_only=True))
+    assert row[0] == "'-1+1"
+    assert row[1] == "'\t=1"
+    assert row[4] == "abcdef"
+    assert row[5] == "'=1+1"
+
+    csv_rows = list(csv.reader(StringIO(long_bytes.decode("utf-8-sig"))))
+    assert csv_rows[0][6] == "'+BAD"
+    assert csv_rows[1][0] == "'-1+1"
+    assert csv_rows[1][1] == "'\t=1"
+    assert csv_rows[1][6] == "abcdef"
+    assert csv_rows[1][7] == "'=1+1"
