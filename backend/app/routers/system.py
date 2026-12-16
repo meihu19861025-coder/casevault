@@ -39,7 +39,7 @@ def _format_settings_response(settings_map: dict[str, str]) -> dict[str, Any]:
     return {
         "ai_base_url": settings_map.get("ai_base_url", ""),
         "ai_api_key": mask_api_key(raw_api_key),
-        "has_ai_api_key": bool(raw_api_key.strip()),
+        "has_api_key": bool(raw_api_key.strip()),
         "ai_model_name": settings_map.get("ai_model_name", ""),
         "max_image_edge": max_edge,
         "save_redacted_only": save_redacted,
@@ -119,13 +119,6 @@ def login(body: LoginRequest, response: Response) -> dict[str, Any]:
         "token": token,
         "passcode_required": bool(passcode),
     }
-
-
-@router.post("/auth/logout")
-def logout(response: Response) -> dict[str, bool]:
-    """Clear the access token cookie."""
-    response.delete_cookie(key=COOKIE_NAME, path="/")
-    return {"ok": True}
 
 
 @router.get("/network-info")

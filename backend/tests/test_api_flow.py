@@ -77,9 +77,19 @@ def test_study_fields_soft_delete_restore_and_reorder(client: TestClient) -> Non
     assert del_resp.status_code == 200
     assert del_resp.json()["is_active"] is False
 
+    # Default fields query & study detail return only active fields
+    assert len(client.get(f"/api/studies/{study_id}/fields").json()) == 17
+    assert len(client.get(f"/api/studies/{study_id}/fields", params={"include_inactive": "true"}).json()) == 18
+    assert len(client.get(f"/api/studies/{study_id}").json()["fields"]) == 17
+
     studies_list = client.get("/api/studies").json()
     matched = [s for s in studies_list if s["id"] == study_id][0]
     assert matched["field_count"] == 17
+
+    # Update study via PATCH
+    patch_study = client.patch(f"/api/studies/{study_id}", json={"description": "已更新课题"})
+    assert patch_study.status_code == 200
+    assert patch_study.json()["description"] == "已更新课题"
 
     # Restore first field
     restore_resp = client.patch(f"/api/fields/{first_field['id']}", json={"is_active": True})
@@ -130,9 +140,14 @@ def test_patients_visits_search_and_cleanup(client: TestClient) -> None:
     assert new_visit.status_code in (200, 201)
     assert new_visit.json()["visit_name"] == "计划外复诊"
 
+    # Update patient via PATCH
+    patch_p1 = client.patch(f"/api/patients/{p1_data['id']}", json={"note": "已更新备注"})
+    assert patch_p1.status_code == 200
+    assert patch_p1.json()["note"] == "已更新备注"
+
     # Mark one visit of p2 as verified and filter by status
     p2_visit_id = p2["visits"][0]["id"]
-    upd = client.put(f"/api/visits/{p2_visit_id}", json={"status": "verified"})
+    upd = client.patch(f"/api/visits/{p2_visit_id}", json={"status": "verified"})
     assert upd.status_code == 200
     assert upd.json()["status"] == "verified"
 
@@ -172,32 +187,49 @@ def test_images_extract_conflicts_manual_edit_delete_and_export(
     ).json()
     visit_id = patient["visits"][0]["id"]
 
-    # Invalid MIME rejected with 400
+    # Invalid MIME rejected with 400 (and batch rollback leaves 0 images)
     bad_upload = client.post(
         f"/api/visits/{visit_id}/images",
-        files={"file": ("notes.txt", b"hello", "text/plain")},
+        files=[
+            ("files", ("good.jpg", _make_image_bytes("JPEG", (1, 2, 3)), "image/jpeg")),
+            ("files", ("notes.txt", b"hello", "text/plain")),
+        ],
     )
     assert bad_upload.status_code == 400
+    assert client.get(f"/api/visits/{visit_id}").json()["images"] == []
 
-    # Upload 2 valid images
-    img1_resp = client.post(
+    # Batch upload 2 valid images
+    upload_resp = client.post(
         f"/api/visits/{visit_id}/images",
-        files={"file": ("lab1.jpg", _make_image_bytes("JPEG", (10, 20, 30)), "image/jpeg")},
+        files=[
+            ("files", ("lab1.jpg", _make_image_bytes("JPEG", (10, 20, 30)), "image/jpeg")),
+            ("files", ("lab2.png", _make_image_bytes("PNG", (40, 50, 60)), "image/png")),
+        ],
     )
-    img2_resp = client.post(
-        f"/api/visits/{visit_id}/images",
-        files={"file": ("lab2.png", _make_image_bytes("PNG", (40, 50, 60)), "image/png")},
-    )
-    assert img1_resp.status_code in (200, 201)
-    assert img2_resp.status_code in (200, 201)
-    img1_id = img1_resp.json()["id"]
-    img2_id = img2_resp.json()["id"]
+    assert upload_resp.status_code in (200, 201)
+    uploaded_images = upload_resp.json()
+    assert isinstance(uploaded_images, list)
+    assert len(uploaded_images) == 2
+    img1_id = uploaded_images[0]["id"]
+    img2_id = uploaded_images[1]["id"]
+    assert uploaded_images[0]["url"] == f"/api/images/{img1_id}/file"
 
     # Fetch stored JPEG file
     file_resp = client.get(f"/api/images/{img1_id}/file")
     assert file_resp.status_code == 200
     assert file_resp.headers["content-type"] == "image/jpeg"
     assert file_resp.content.startswith(b"\xff\xd8")
+
+    # If all images fail on initial extraction, visit stays pending_extract
+    def all_fail_extract(**kwargs: Any) -> tuple[str, list[dict[str, Any]]]:
+        raise AIExtractionError("服务不可用", http_status=502, raw_response="")
+
+    monkeypatch.setattr("app.routers.extract.extract_from_image", all_fail_extract)
+    initial_fail_resp = client.post(f"/api/visits/{visit_id}/extract", json={})
+    assert initial_fail_resp.status_code == 200
+    assert initial_fail_resp.json()["failed"] == 2
+    assert initial_fail_resp.json()["visit_status"] == "pending_extract"
+    assert client.get(f"/api/visits/{visit_id}").json()["visit"]["status"] == "pending_extract"
 
     # Monkeypatch extract_from_image: image 1 fills wbc & age; image 2 conflicts on wbc and fills hb
     call_counter = {"n": 0}
@@ -229,31 +261,36 @@ def test_images_extract_conflicts_manual_edit_delete_and_export(
     assert extract_data["conflicts"] == 1
 
     visit_detail = client.get(f"/api/visits/{visit_id}").json()
-    assert visit_detail["status"] == "pending_review"
-    vals_by_key = {v["field_key"]: v for v in visit_detail["values"]}
-    assert vals_by_key["wbc"]["value"] == "6.5"
-    assert vals_by_key["wbc"]["conflict_value"] == "8.2"
-    assert vals_by_key["wbc"]["conflict_image_id"] == img2_id
-    assert vals_by_key["hb"]["value"] == "132"
+    assert visit_detail["visit"]["status"] == "pending_review"
+    assert visit_detail["patient"]["case_code"] == "P-100"
+    assert visit_detail["patient"]["study_name"] == "提取测试研究"
+    assert isinstance(visit_detail["values"], dict)
+
+    wbc_id = fields_by_key["wbc"]["id"]
+    hb_id = fields_by_key["hb"]["id"]
+    age_id = fields_by_key["age"]["id"]
+    assert visit_detail["values"][str(wbc_id)]["value"] == "6.5"
+    assert visit_detail["values"][str(wbc_id)]["conflict_value"] == "8.2"
+    assert visit_detail["values"][str(wbc_id)]["conflict_image_id"] == img2_id
+    assert visit_detail["values"][str(hb_id)]["value"] == "132"
 
     # Resolve conflict with keep_current
-    wbc_id = fields_by_key["wbc"]["id"]
     keep_resp = client.post(
         f"/api/visits/{visit_id}/values/{wbc_id}/resolve",
         json={"action": "keep_current"},
     )
     assert keep_resp.status_code == 200
     visit_detail = client.get(f"/api/visits/{visit_id}").json()
-    vals_by_key = {v["field_key"]: v for v in visit_detail["values"]}
-    assert vals_by_key["wbc"]["value"] == "6.5"
-    assert vals_by_key["wbc"]["conflict_value"] is None
+    assert visit_detail["values"][str(wbc_id)]["value"] == "6.5"
+    assert visit_detail["values"][str(wbc_id)]["conflict_value"] is None
 
     # Upload image 3 -> raise AIExtractionError -> marked failed -> retry without image_ids picks it up
     img3_resp = client.post(
         f"/api/visits/{visit_id}/images",
-        files={"file": ("lab3.jpg", _make_image_bytes("JPEG", (90, 90, 90)), "image/jpeg")},
+        files=[("files", ("lab3.jpg", _make_image_bytes("JPEG", (90, 90, 90)), "image/jpeg"))],
     )
-    img3_id = img3_resp.json()["id"]
+    assert img3_resp.status_code in (200, 201)
+    img3_id = img3_resp.json()[0]["id"]
 
     def failing_extract(**kwargs: Any) -> tuple[str, list[dict[str, Any]]]:
         raise AIExtractionError("模型调用超时", http_status=504, raw_response="timeout")
@@ -282,16 +319,14 @@ def test_images_extract_conflicts_manual_edit_delete_and_export(
     assert retry_resp.json()["succeeded"] == 1
 
     # Accept conflict on age
-    age_id = fields_by_key["age"]["id"]
     accept_resp = client.post(
         f"/api/visits/{visit_id}/values/{age_id}/resolve",
         json={"action": "accept_conflict"},
     )
     assert accept_resp.status_code == 200
     visit_detail = client.get(f"/api/visits/{visit_id}").json()
-    vals_by_key = {v["field_key"]: v for v in visit_detail["values"]}
-    assert vals_by_key["age"]["value"] == "55"
-    assert vals_by_key["age"]["conflict_value"] is None
+    assert visit_detail["values"][str(age_id)]["value"] == "55"
+    assert visit_detail["values"][str(age_id)]["conflict_value"] is None
 
     # Manual value update
     manual_resp = client.put(
@@ -300,9 +335,8 @@ def test_images_extract_conflicts_manual_edit_delete_and_export(
     )
     assert manual_resp.status_code == 200
     visit_detail = client.get(f"/api/visits/{visit_id}").json()
-    vals_by_key = {v["field_key"]: v for v in visit_detail["values"]}
-    assert vals_by_key["age"]["value"] == "56"
-    assert vals_by_key["age"]["source"] == "manual"
+    assert visit_detail["values"][str(age_id)]["value"] == "56"
+    assert visit_detail["values"][str(age_id)]["source"] == "manual"
 
     # Seed conflict pointing to image 2, then delete image 2 -> conflict_value must become None
     def seed_conflict(**kwargs: Any) -> tuple[str, list[dict[str, Any]]]:
@@ -315,16 +349,14 @@ def test_images_extract_conflicts_manual_edit_delete_and_export(
     reextract_img2 = client.post(f"/api/visits/{visit_id}/extract", json={"image_ids": [img2_id]})
     assert reextract_img2.status_code == 200
     visit_detail = client.get(f"/api/visits/{visit_id}").json()
-    vals_by_key = {v["field_key"]: v for v in visit_detail["values"]}
-    assert vals_by_key["wbc"]["conflict_value"] == "9.9"
-    assert vals_by_key["wbc"]["conflict_image_id"] == img2_id
+    assert visit_detail["values"][str(wbc_id)]["conflict_value"] == "9.9"
+    assert visit_detail["values"][str(wbc_id)]["conflict_image_id"] == img2_id
 
     del_img2 = client.delete(f"/api/images/{img2_id}")
     assert del_img2.status_code == 200
     visit_detail = client.get(f"/api/visits/{visit_id}").json()
-    vals_by_key = {v["field_key"]: v for v in visit_detail["values"]}
-    assert vals_by_key["wbc"]["conflict_value"] is None
-    assert vals_by_key["wbc"]["conflict_image_id"] is None
+    assert visit_detail["values"][str(wbc_id)]["conflict_value"] is None
+    assert visit_detail["values"][str(wbc_id)]["conflict_image_id"] is None
 
     # Export wide xlsx
     export_resp = client.get(
@@ -351,6 +383,7 @@ def test_passcode_auth_and_api_key_masking(client: TestClient) -> None:
     )
     assert put_key.status_code == 200
     assert put_key.json()["ai_api_key"] == "sk-****7654"
+    assert put_key.json()["has_api_key"] is True
 
     # Updating settings with masked or empty key does NOT overwrite existing key
     put_masked = client.put(

@@ -16,14 +16,30 @@ from app.services.image_store import (
 router = APIRouter(prefix="/api", tags=["images"])
 
 
+def _serialize_image(row: Any) -> dict[str, Any]:
+    img_id = int(row["id"])
+    return {
+        "id": img_id,
+        "visit_id": int(row["visit_id"]),
+        "url": f"/api/images/{img_id}/file",
+        "original_filename": str(row["original_filename"]),
+        "is_redacted": bool(row["is_redacted"]),
+        "ocr_status": str(row["ocr_status"]),
+        "ocr_error": str(row["ocr_error"]),
+        "raw_ai_response": str(row["raw_ai_response"]),
+        "created_at": str(row["created_at"]),
+    }
+
+
 @router.post("/visits/{visit_id}/images", status_code=201)
-async def upload_visit_image(
+async def upload_visit_images(
     visit_id: int,
-    file: UploadFile = File(...),
+    files: list[UploadFile] = File(...),
     is_redacted: bool = Form(True),
-) -> dict[str, Any]:
-    """Validate, normalize, and store an uploaded medical record image for a visit."""
-    raw_bytes = await file.read()
+) -> list[dict[str, Any]]:
+    """Validate, normalize, and batch-store uploaded medical record images for a visit."""
+    if not files:
+        raise HTTPException(status_code=400, detail="请至少选择一张图片")
 
     with get_connection() as conn:
         visit_row = conn.execute(
@@ -47,51 +63,64 @@ async def upload_visit_image(
         except ValueError:
             max_image_edge = 2048
 
+    saved_files: list[tuple[str, str]] = []
     try:
-        relative_path = save_uploaded_image(
-            raw_bytes=raw_bytes,
-            content_type=file.content_type or "",
-            study_id=study_id,
-            visit_id=visit_id,
-            max_image_edge=max_image_edge,
-        )
+        for upload in files:
+            raw_bytes = await upload.read()
+            relative_path = save_uploaded_image(
+                raw_bytes=raw_bytes,
+                content_type=upload.content_type or "",
+                study_id=study_id,
+                visit_id=visit_id,
+                max_image_edge=max_image_edge,
+            )
+            saved_files.append((relative_path, (upload.filename or "").strip()))
     except ImageValidationError as exc:
+        for rel_path, _ in saved_files:
+            try:
+                delete_image_file(rel_path)
+            except ImageValidationError:
+                pass
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    with get_connection() as conn:
-        cur = conn.execute(
-            """
-            INSERT INTO visit_images (visit_id, file_path, original_filename, is_redacted, ocr_status)
-            VALUES (?, ?, ?, ?, 'pending')
-            """,
-            (
-                visit_id,
-                relative_path,
-                (file.filename or "").strip(),
-                1 if is_redacted else 0,
-            ),
-        )
-        conn.commit()
-        row = conn.execute(
-            """
-            SELECT id, visit_id, file_path, original_filename, is_redacted, ocr_status, ocr_error, created_at
-            FROM visit_images
-            WHERE id = ?
-            """,
-            (cur.lastrowid,),
-        ).fetchone()
+    inserted_ids: list[int] = []
+    try:
+        with get_connection() as conn:
+            for relative_path, original_filename in saved_files:
+                cur = conn.execute(
+                    """
+                    INSERT INTO visit_images (visit_id, file_path, original_filename, is_redacted, ocr_status)
+                    VALUES (?, ?, ?, ?, 'pending')
+                    """,
+                    (
+                        visit_id,
+                        relative_path,
+                        original_filename,
+                        1 if is_redacted else 0,
+                    ),
+                )
+                inserted_ids.append(int(cur.lastrowid))
+            conn.commit()
 
-    assert row is not None
-    return {
-        "id": int(row["id"]),
-        "visit_id": int(row["visit_id"]),
-        "file_path": str(row["file_path"]),
-        "original_filename": str(row["original_filename"]),
-        "is_redacted": bool(row["is_redacted"]),
-        "ocr_status": str(row["ocr_status"]),
-        "ocr_error": str(row["ocr_error"]),
-        "created_at": str(row["created_at"]),
-    }
+            placeholders = ",".join("?" for _ in inserted_ids)
+            rows = conn.execute(
+                f"""
+                SELECT id, visit_id, original_filename, is_redacted, ocr_status, ocr_error, raw_ai_response, created_at
+                FROM visit_images
+                WHERE id IN ({placeholders})
+                ORDER BY id ASC
+                """,
+                inserted_ids,
+            ).fetchall()
+    except Exception:
+        for rel_path, _ in saved_files:
+            try:
+                delete_image_file(rel_path)
+            except ImageValidationError:
+                pass
+        raise
+
+    return [_serialize_image(row) for row in rows]
 
 
 @router.get("/images/{image_id}/file")

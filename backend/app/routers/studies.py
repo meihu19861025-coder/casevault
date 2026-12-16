@@ -205,8 +205,8 @@ def get_study(study_id: int) -> dict[str, Any]:
         field_rows = conn.execute(
             """
             SELECT * FROM crf_fields
-            WHERE study_id = ?
-            ORDER BY is_active DESC, sort_order ASC, id ASC
+            WHERE study_id = ? AND is_active = 1
+            ORDER BY sort_order ASC, id ASC
             """,
             (study_id,),
         ).fetchall()
@@ -214,7 +214,7 @@ def get_study(study_id: int) -> dict[str, Any]:
     return summary
 
 
-@router.put("/studies/{study_id}")
+@router.patch("/studies/{study_id}")
 def update_study(study_id: int, body: StudyUpdate) -> dict[str, Any]:
     """Update study metadata and/or visit template."""
     with get_connection() as conn:
@@ -267,7 +267,7 @@ def delete_study(study_id: int) -> dict[str, Any]:
 @router.get("/studies/{study_id}/fields")
 def list_study_fields(
     study_id: int,
-    include_inactive: bool = Query(True),
+    include_inactive: bool = Query(False),
 ) -> list[dict[str, Any]]:
     """List CRF fields belonging to a study."""
     with get_connection() as conn:

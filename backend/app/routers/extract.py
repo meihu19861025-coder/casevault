@@ -176,19 +176,7 @@ def extract_visit_images(visit_id: int, body: ExtractRequest | None = None) -> d
         ).fetchone()
         current_status = str(latest_visit["status"]) if latest_visit is not None else "pending_extract"
 
-        pending_row = conn.execute(
-            """
-            SELECT COUNT(*) AS cnt
-            FROM visit_images
-            WHERE visit_id = ? AND ocr_status IN ('pending', 'processing')
-            """,
-            (visit_id,),
-        ).fetchone()
-        remaining_pending = int(pending_row["cnt"]) if pending_row is not None else 0
-
-        if current_status == "pending_extract" and (
-            succeeded > 0 or (len(target_images) > 0 and remaining_pending == 0)
-        ):
+        if current_status == "pending_extract" and succeeded > 0:
             conn.execute(
                 """
                 UPDATE visits

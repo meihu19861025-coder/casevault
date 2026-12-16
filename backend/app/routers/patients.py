@@ -187,21 +187,7 @@ def create_patient(study_id: int, body: PatientCreate) -> dict[str, Any]:
     return _serialize_patient(patient_row, [_serialize_visit(v) for v in visit_rows])
 
 
-@router.get("/patients/{patient_id}")
-def get_patient(patient_id: int) -> dict[str, Any]:
-    """Return a single patient and its visits."""
-    with get_connection() as conn:
-        patient_row = conn.execute("SELECT * FROM patients WHERE id = ?", (patient_id,)).fetchone()
-        if patient_row is None:
-            raise HTTPException(status_code=404, detail="患者不存在")
-        visit_rows = conn.execute(
-            "SELECT * FROM visits WHERE patient_id = ? ORDER BY sort_order ASC, id ASC",
-            (patient_id,),
-        ).fetchall()
-    return _serialize_patient(patient_row, [_serialize_visit(v) for v in visit_rows])
-
-
-@router.put("/patients/{patient_id}")
+@router.patch("/patients/{patient_id}")
 def update_patient(patient_id: int, body: PatientUpdate) -> dict[str, Any]:
     """Update patient case_code, note, or enrolled_at."""
     with get_connection() as conn:
@@ -318,13 +304,20 @@ def create_visit(patient_id: int, body: VisitCreate) -> dict[str, Any]:
 
 @router.get("/visits/{visit_id}")
 def get_visit_detail(visit_id: int) -> dict[str, Any]:
-    """Return visit metadata, uploaded images, active CRF fields, and field values."""
+    """Return visit metadata, patient context, active CRF fields, images, and keyed field values."""
     with get_connection() as conn:
         visit_row = conn.execute(
             """
-            SELECT v.*, p.study_id, p.case_code
+            SELECT
+                v.*,
+                p.study_id,
+                p.case_code,
+                p.note,
+                p.enrolled_at,
+                s.name AS study_name
             FROM visits v
             JOIN patients p ON p.id = v.patient_id
+            JOIN studies s ON s.id = p.study_id
             WHERE v.id = ?
             """,
             (visit_id,),
@@ -335,7 +328,7 @@ def get_visit_detail(visit_id: int) -> dict[str, Any]:
         study_id = int(visit_row["study_id"])
         image_rows = conn.execute(
             """
-            SELECT id, visit_id, file_path, original_filename, is_redacted, ocr_status, ocr_error, created_at
+            SELECT id, visit_id, original_filename, is_redacted, ocr_status, ocr_error, raw_ai_response, created_at
             FROM visit_images
             WHERE visit_id = ?
             ORDER BY id ASC
@@ -354,7 +347,7 @@ def get_visit_detail(visit_id: int) -> dict[str, Any]:
 
         value_rows = conn.execute(
             """
-            SELECT fv.*, cf.field_key
+            SELECT fv.*
             FROM field_values fv
             JOIN crf_fields cf ON cf.id = fv.field_id
             WHERE fv.visit_id = ?
@@ -363,61 +356,67 @@ def get_visit_detail(visit_id: int) -> dict[str, Any]:
             (visit_id,),
         ).fetchall()
 
-    result = _serialize_visit(visit_row)
-    result["study_id"] = study_id
-    result["case_code"] = str(visit_row["case_code"])
-    result["images"] = [
-        {
-            "id": int(im["id"]),
-            "visit_id": int(im["visit_id"]),
-            "file_path": str(im["file_path"]),
-            "original_filename": str(im["original_filename"]),
-            "is_redacted": bool(im["is_redacted"]),
-            "ocr_status": str(im["ocr_status"]),
-            "ocr_error": str(im["ocr_error"]),
-            "created_at": str(im["created_at"]),
-        }
-        for im in image_rows
-    ]
-    result["fields"] = [
-        {
-            "id": int(f["id"]),
-            "study_id": int(f["study_id"]),
-            "section": str(f["section"]),
-            "field_key": str(f["field_key"]),
-            "label": str(f["label"]),
-            "field_type": str(f["field_type"]),
-            "unit": str(f["unit"]),
-            "options": _parse_json_list(f["options"]),
-            "ai_hint": str(f["ai_hint"]),
-            "sort_order": int(f["sort_order"]),
-            "is_active": bool(f["is_active"]),
-        }
-        for f in field_rows
-    ]
-    result["values"] = [
-        {
-            "id": int(v["id"]),
-            "visit_id": int(v["visit_id"]),
-            "field_id": int(v["field_id"]),
-            "field_key": str(v["field_key"]),
-            "value": str(v["value"]),
-            "source": str(v["source"]),
-            "source_image_id": v["source_image_id"],
-            "confidence": str(v["confidence"]),
-            "evidence": str(v["evidence"]),
-            "conflict_value": v["conflict_value"],
-            "conflict_image_id": v["conflict_image_id"],
-            "conflict_confidence": str(v["conflict_confidence"]),
-            "conflict_evidence": str(v["conflict_evidence"]),
-            "updated_at": str(v["updated_at"]),
-        }
-        for v in value_rows
-    ]
-    return result
+    return {
+        "visit": _serialize_visit(visit_row),
+        "patient": {
+            "id": int(visit_row["patient_id"]),
+            "study_id": study_id,
+            "study_name": str(visit_row["study_name"]),
+            "case_code": str(visit_row["case_code"]),
+            "note": str(visit_row["note"]),
+            "enrolled_at": str(visit_row["enrolled_at"]),
+        },
+        "fields": [
+            {
+                "id": int(f["id"]),
+                "study_id": int(f["study_id"]),
+                "section": str(f["section"]),
+                "field_key": str(f["field_key"]),
+                "label": str(f["label"]),
+                "field_type": str(f["field_type"]),
+                "unit": str(f["unit"]),
+                "options": _parse_json_list(f["options"]),
+                "ai_hint": str(f["ai_hint"]),
+                "sort_order": int(f["sort_order"]),
+                "is_active": bool(f["is_active"]),
+                "created_at": str(f["created_at"]),
+            }
+            for f in field_rows
+        ],
+        "images": [
+            {
+                "id": int(im["id"]),
+                "visit_id": int(im["visit_id"]),
+                "url": f"/api/images/{int(im['id'])}/file",
+                "original_filename": str(im["original_filename"]),
+                "is_redacted": bool(im["is_redacted"]),
+                "ocr_status": str(im["ocr_status"]),
+                "ocr_error": str(im["ocr_error"]),
+                "raw_ai_response": str(im["raw_ai_response"]),
+                "created_at": str(im["created_at"]),
+            }
+            for im in image_rows
+        ],
+        "values": {
+            str(int(v["field_id"])): {
+                "field_id": int(v["field_id"]),
+                "value": str(v["value"]),
+                "source": str(v["source"]),
+                "source_image_id": v["source_image_id"],
+                "confidence": str(v["confidence"]),
+                "evidence": str(v["evidence"]),
+                "conflict_value": v["conflict_value"],
+                "conflict_image_id": v["conflict_image_id"],
+                "conflict_confidence": str(v["conflict_confidence"]),
+                "conflict_evidence": str(v["conflict_evidence"]),
+                "updated_at": str(v["updated_at"]),
+            }
+            for v in value_rows
+        },
+    }
 
 
-@router.put("/visits/{visit_id}")
+@router.patch("/visits/{visit_id}")
 def update_visit(visit_id: int, body: VisitUpdate) -> dict[str, Any]:
     """Update visit name, date, sort_order, or verification status."""
     with get_connection() as conn:
