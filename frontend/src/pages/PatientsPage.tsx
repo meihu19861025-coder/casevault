@@ -276,10 +276,13 @@ export function PatientsPage() {
     setFilterState({ studyId: numericStudyId, q: '', status: 'all' })
     setExportOpen(false)
     setCreateOpen(false)
+    setCreating(false)
     setCreateError('')
     setAddVisitTarget(null)
+    setAddingVisit(false)
     setAddVisitError('')
     setDeleteTarget(null)
+    setDeleting(false)
     setDeleteError('')
 
     void loadStudy(version)
@@ -544,6 +547,10 @@ export function PatientsPage() {
     void loadStudy(version)
     void loadPatients(filterState.q, filterState.status, version)
   }
+
+  const handleCloseExportModal = useCallback(() => {
+    setExportOpen(false)
+  }, [])
 
   const renderVisitPills = (visits: Visit[]) => {
     if (visits.length === 0) {
@@ -936,7 +943,7 @@ export function PatientsPage() {
         studyId={numericStudyId}
         studyName={study?.name}
         open={exportOpen}
-        onClose={() => setExportOpen(false)}
+        onClose={handleCloseExportModal}
       />
 
       {createOpen && (
@@ -993,10 +1000,11 @@ export function PatientsPage() {
                   id="patient-case-code"
                   type="text"
                   autoFocus
+                  disabled={creating}
                   value={caseCode}
                   onChange={(e) => setCaseCode(e.target.value)}
                   placeholder="例如：CASE-001"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 focus:border-teal-600 focus:ring-2 focus:ring-teal-500/20 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono text-sm text-slate-900 focus:border-teal-600 focus:ring-2 focus:ring-teal-500/20 focus:outline-none disabled:bg-slate-50 disabled:opacity-60"
                 />
                 <p className="mt-1 text-[11px] text-slate-500">
                   创建后将按课题默认访视模板自动生成访视节点，并直接进入首个访视采集工作台。
@@ -1013,10 +1021,11 @@ export function PatientsPage() {
                 <textarea
                   id="patient-note"
                   rows={2}
+                  disabled={creating}
                   value={note}
                   onChange={(e) => setNote(e.target.value)}
                   placeholder="可记录分组信息（如试验组 A / 门诊随访），请勿填写姓名或住院号"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:ring-2 focus:ring-teal-500/20 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:ring-2 focus:ring-teal-500/20 focus:outline-none disabled:bg-slate-50 disabled:opacity-60"
                 />
                 <p className="mt-1 text-[11px] text-amber-700">
                   隐私提示：请勿填写患者真实姓名、身份证号、手机号或住院号等可识别信息。
@@ -1033,9 +1042,10 @@ export function PatientsPage() {
                 <input
                   id="patient-enrolled-at"
                   type="date"
+                  disabled={creating}
                   value={enrolledAt}
                   onChange={(e) => setEnrolledAt(e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:ring-2 focus:ring-teal-500/20 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:ring-2 focus:ring-teal-500/20 focus:outline-none disabled:bg-slate-50 disabled:opacity-60"
                 />
               </div>
 
@@ -1083,7 +1093,7 @@ export function PatientsPage() {
           }}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
+            className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-center justify-between gap-3">
@@ -1129,10 +1139,11 @@ export function PatientsPage() {
                   id="new-visit-name"
                   type="text"
                   autoFocus
+                  disabled={addingVisit}
                   value={visitName}
                   onChange={(e) => setVisitName(e.target.value)}
                   placeholder="例如：3个月复查、出院前、计划外随访"
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:ring-2 focus:ring-teal-500/20 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:ring-2 focus:ring-teal-500/20 focus:outline-none disabled:bg-slate-50 disabled:opacity-60"
                 />
                 {visitTemplateSuggestions.length > 0 && (
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -1143,7 +1154,7 @@ export function PatientsPage() {
                         type="button"
                         disabled={addingVisit}
                         onClick={() => setVisitName(node)}
-                        className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 transition hover:bg-teal-50 hover:text-teal-700"
+                        className="rounded-full bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 transition hover:bg-teal-50 hover:text-teal-700 disabled:cursor-not-allowed disabled:opacity-50"
                       >
                         {node}
                       </button>
@@ -1162,9 +1173,10 @@ export function PatientsPage() {
                 <input
                   id="new-visit-date"
                   type="date"
+                  disabled={addingVisit}
                   value={visitDate}
                   onChange={(e) => setVisitDate(e.target.value)}
-                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:ring-2 focus:ring-teal-500/20 focus:outline-none"
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-teal-600 focus:ring-2 focus:ring-teal-500/20 focus:outline-none disabled:bg-slate-50 disabled:opacity-60"
                 />
               </div>
 
@@ -1212,7 +1224,7 @@ export function PatientsPage() {
           }}
         >
           <div
-            className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
+            className="max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start gap-3">

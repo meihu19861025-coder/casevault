@@ -82,13 +82,10 @@ export function ExportModal({
   }, [])
 
   useEffect(() => {
-    if (open) {
-      setError('')
-      setExporting(false)
-    } else {
-      reqIdRef.current += 1
-    }
-  }, [open])
+    reqIdRef.current += 1
+    setError('')
+    setExporting(false)
+  }, [open, studyId])
 
   useEffect(() => {
     if (!open) {
