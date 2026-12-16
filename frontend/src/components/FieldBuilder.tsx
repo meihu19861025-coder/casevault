@@ -11,7 +11,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react'
-import { ApiError } from '../api/client'
+import { getErrorMessage } from '../api/client'
 import type {
   CrfField,
   FieldCreatePayload,
@@ -72,16 +72,6 @@ const EMPTY_FORM: FieldFormState = {
   ai_hint: '',
 }
 
-function getErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) {
-    return err.detail
-  }
-  if (err instanceof Error && err.message) {
-    return err.message
-  }
-  return fallback
-}
-
 function parseOptionsText(raw: string): string[] {
   const seen = new Set<string>()
   const result: string[] = []
@@ -102,9 +92,10 @@ function suggestFieldKey(label: string, existingKeys: Set<string>): string {
   }
 
   const asciiWords = trimmed.match(/[a-zA-Z0-9]+/g)
-  const baseSlug = asciiWords
+  const rawSlug = asciiWords
     ? asciiWords.join('_').toLowerCase().replace(/^_+|_+$/g, '')
     : ''
+  const baseSlug = rawSlug && /^\d+$/.test(rawSlug) ? `field_${rawSlug}` : rawSlug
 
   if (baseSlug) {
     let candidate = baseSlug.slice(0, 80)
@@ -258,6 +249,7 @@ export function FieldBuilder({
 
     setSubmitting(true)
     setModalError('')
+    setActionError('')
     try {
       if (editingField) {
         await onUpdate(editingField.id, {
@@ -442,7 +434,8 @@ export function FieldBuilder({
               <ul className="divide-y divide-slate-100">
                 {group.items.map((field, itemIndex) => {
                   const isBusy = busyId === field.id
-                  const disableActions = isBusy || reordering
+                  const disableActions = busyId !== null || reordering
+                  const fieldOptions = field.options ?? []
                   return (
                     <li
                       key={field.id}
@@ -466,11 +459,11 @@ export function FieldBuilder({
                           )}
                         </div>
 
-                        {(field.options.length > 0 || field.ai_hint) && (
+                        {(fieldOptions.length > 0 || field.ai_hint) && (
                           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
-                            {field.options.length > 0 && (
+                            {fieldOptions.length > 0 && (
                               <span className="truncate">
-                                选项：{field.options.join(' / ')}
+                                选项：{fieldOptions.join(' / ')}
                               </span>
                             )}
                             {field.ai_hint && (
@@ -583,7 +576,7 @@ export function FieldBuilder({
                     <button
                       type="button"
                       onClick={() => void handleToggleActive(field, true)}
-                      disabled={isBusy || reordering}
+                      disabled={busyId !== null || reordering}
                       className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-teal-200 bg-white px-2.5 py-1.5 text-xs font-medium text-teal-700 transition hover:bg-teal-50 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       <RotateCcw className="h-3.5 w-3.5" />
@@ -622,12 +615,9 @@ export function FieldBuilder({
               </h3>
               <button
                 type="button"
-                onClick={() => {
-                  if (!submitting) {
-                    setModalOpen(false)
-                  }
-                }}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                onClick={() => setModalOpen(false)}
+                disabled={submitting}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 disabled:cursor-not-allowed disabled:opacity-50"
                 aria-label="关闭"
               >
                 <X className="h-5 w-5" />

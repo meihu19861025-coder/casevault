@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react'
 import { Link, useParams } from 'react-router-dom'
-import { api, ApiError } from '../api/client'
+import { api, getErrorMessage } from '../api/client'
 import type {
   CrfField,
   FieldCreatePayload,
@@ -19,16 +19,6 @@ import type {
   StudyDetail,
 } from '../api/types'
 import { FieldBuilder } from '../components/FieldBuilder'
-
-function getErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) {
-    return err.detail
-  }
-  if (err instanceof Error && err.message) {
-    return err.message
-  }
-  return fallback
-}
 
 function areStringArraysEqual(a: string[], b: string[]): boolean {
   if (a.length !== b.length) {
@@ -54,6 +44,8 @@ export function StudySchemaPage() {
   const [visitsSaved, setVisitsSaved] = useState(false)
   const [visitsError, setVisitsError] = useState('')
   const savedTimerRef = useRef<number | null>(null)
+  const routeVersionRef = useRef(0)
+  const loadReqIdRef = useRef(0)
 
   const clearSavedTimer = useCallback(() => {
     if (savedTimerRef.current !== null) {
@@ -62,42 +54,80 @@ export function StudySchemaPage() {
     }
   }, [])
 
-  useEffect(() => {
-    return () => clearSavedTimer()
+  const resetRouteState = useCallback(() => {
+    clearSavedTimer()
+    setStudy(null)
+    setFields([])
+    setVisitNodes(['基线'])
+    setNewNodeText('')
+    setNodeHint('')
+    setSavingVisits(false)
+    setVisitsSaved(false)
+    setVisitsError('')
+    setLoadError('')
   }, [clearSavedTimer])
 
-  const loadData = useCallback(async () => {
-    if (!isValidId) {
-      setLoading(false)
-      setLoadError('无效的课题 ID')
-      return
-    }
-    setLoading(true)
-    setLoadError('')
-    try {
-      const [studyDetail, allFields] = await Promise.all([
-        api.getStudy(numericStudyId),
-        api.listStudyFields(numericStudyId, true),
-      ])
-      setStudy(studyDetail)
-      setFields(allFields)
-      setVisitNodes(
-        studyDetail.visit_template.length > 0
-          ? studyDetail.visit_template
-          : ['基线'],
-      )
-      setVisitsError('')
-      setNodeHint('')
-    } catch (err) {
-      setLoadError(getErrorMessage(err, '加载课题模板信息失败，请检查网络连接'))
-    } finally {
-      setLoading(false)
-    }
-  }, [isValidId, numericStudyId])
+  const loadData = useCallback(
+    async (expectedVersion = routeVersionRef.current) => {
+      const reqId = ++loadReqIdRef.current
+      resetRouteState()
+
+      if (!isValidId) {
+        if (expectedVersion === routeVersionRef.current) {
+          setLoading(false)
+          setLoadError('无效的课题 ID')
+        }
+        return
+      }
+
+      setLoading(true)
+      try {
+        const [studyDetail, allFields] = await Promise.all([
+          api.getStudy(numericStudyId),
+          api.listStudyFields(numericStudyId, true),
+        ])
+        if (
+          expectedVersion !== routeVersionRef.current ||
+          reqId !== loadReqIdRef.current
+        ) {
+          return
+        }
+        setStudy(studyDetail)
+        setFields(allFields)
+        setVisitNodes(
+          studyDetail.visit_template.length > 0
+            ? studyDetail.visit_template
+            : ['基线'],
+        )
+      } catch (err) {
+        if (
+          expectedVersion !== routeVersionRef.current ||
+          reqId !== loadReqIdRef.current
+        ) {
+          return
+        }
+        setLoadError(getErrorMessage(err, '加载课题模板信息失败，请检查网络连接'))
+      } finally {
+        if (
+          expectedVersion === routeVersionRef.current &&
+          reqId === loadReqIdRef.current
+        ) {
+          setLoading(false)
+        }
+      }
+    },
+    [isValidId, numericStudyId, resetRouteState],
+  )
 
   useEffect(() => {
-    void loadData()
-  }, [loadData])
+    const version = ++routeVersionRef.current
+    void loadData(version)
+    return () => {
+      routeVersionRef.current += 1
+      loadReqIdRef.current += 1
+      clearSavedTimer()
+    }
+  }, [numericStudyId, loadData, clearSavedTimer])
 
   const savedTemplate = useMemo(
     () =>
@@ -140,16 +170,21 @@ export function StudySchemaPage() {
     if (!study || visitNodes.length === 0 || savingVisits) {
       return
     }
+    const version = routeVersionRef.current
+    const targetStudyId = study.id
     setSavingVisits(true)
     setVisitsError('')
     setVisitsSaved(false)
     clearSavedTimer()
     try {
-      const updated = await api.updateStudy(study.id, {
+      const updated = await api.updateStudy(targetStudyId, {
         visit_template: visitNodes,
       })
+      if (version !== routeVersionRef.current) {
+        return
+      }
       setStudy((prev) =>
-        prev
+        prev && prev.id === targetStudyId
           ? {
               ...prev,
               visit_template: updated.visit_template,
@@ -162,18 +197,29 @@ export function StudySchemaPage() {
       )
       setVisitsSaved(true)
       savedTimerRef.current = window.setTimeout(() => {
-        setVisitsSaved(false)
+        if (version === routeVersionRef.current) {
+          setVisitsSaved(false)
+        }
         savedTimerRef.current = null
       }, 2500)
     } catch (err) {
+      if (version !== routeVersionRef.current) {
+        return
+      }
       setVisitsError(getErrorMessage(err, '保存默认访视节点失败，请重试'))
     } finally {
-      setSavingVisits(false)
+      if (version === routeVersionRef.current) {
+        setSavingVisits(false)
+      }
     }
   }
 
   const handleCreateField = async (payload: FieldCreatePayload) => {
+    const version = routeVersionRef.current
     const created = await api.createStudyField(numericStudyId, payload)
+    if (version !== routeVersionRef.current) {
+      return
+    }
     setFields((prev) => [...prev, created])
   }
 
@@ -181,12 +227,20 @@ export function StudySchemaPage() {
     fieldId: number,
     payload: FieldUpdatePayload,
   ) => {
+    const version = routeVersionRef.current
     const updated = await api.updateField(fieldId, payload)
+    if (version !== routeVersionRef.current) {
+      return
+    }
     setFields((prev) => prev.map((f) => (f.id === fieldId ? updated : f)))
   }
 
   const handleReorderFields = async (fieldIds: number[]) => {
+    const version = routeVersionRef.current
     const reordered = await api.reorderStudyFields(numericStudyId, fieldIds)
+    if (version !== routeVersionRef.current) {
+      return
+    }
     setFields(reordered)
   }
 
@@ -370,6 +424,7 @@ export function StudySchemaPage() {
       </section>
 
       <FieldBuilder
+        key={study.id}
         fields={fields}
         onCreate={handleCreateField}
         onUpdate={handleUpdateField}

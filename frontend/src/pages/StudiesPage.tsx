@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react'
 import {
   AlertCircle,
   ClipboardList,
@@ -13,18 +20,8 @@ import {
   X,
 } from 'lucide-react'
 import { Link } from 'react-router-dom'
-import { api, ApiError } from '../api/client'
+import { api, getErrorMessage } from '../api/client'
 import type { PresetTemplate, Study } from '../api/types'
-
-function getErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) {
-    return err.detail
-  }
-  if (err instanceof Error && err.message) {
-    return err.message
-  }
-  return fallback
-}
 
 function parseVisitTemplate(raw: string): string[] {
   const seen = new Set<string>()
@@ -60,34 +57,62 @@ export function StudiesPage() {
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
 
+  const loadReqIdRef = useRef(0)
+  const presetsReqIdRef = useRef(0)
+  const mountedRef = useRef(true)
+
   const loadStudies = useCallback(async () => {
+    const reqId = ++loadReqIdRef.current
     setLoading(true)
     setError('')
     try {
       const list = await api.listStudies()
+      if (!mountedRef.current || reqId !== loadReqIdRef.current) {
+        return
+      }
       setStudies(list)
     } catch (err) {
+      if (!mountedRef.current || reqId !== loadReqIdRef.current) {
+        return
+      }
       setError(getErrorMessage(err, '获取课题列表失败，请检查网络连接'))
     } finally {
-      setLoading(false)
+      if (mountedRef.current && reqId === loadReqIdRef.current) {
+        setLoading(false)
+      }
     }
   }, [])
 
   const loadPresets = useCallback(async () => {
+    const reqId = ++presetsReqIdRef.current
     setPresetsLoading(true)
     setPresetsError('')
     try {
       const list = await api.getPresets()
+      if (!mountedRef.current || reqId !== presetsReqIdRef.current) {
+        return
+      }
       setPresets(list)
     } catch (err) {
+      if (!mountedRef.current || reqId !== presetsReqIdRef.current) {
+        return
+      }
       setPresetsError(getErrorMessage(err, '加载预设模板失败'))
     } finally {
-      setPresetsLoading(false)
+      if (mountedRef.current && reqId === presetsReqIdRef.current) {
+        setPresetsLoading(false)
+      }
     }
   }, [])
 
   useEffect(() => {
+    mountedRef.current = true
     void loadStudies()
+    return () => {
+      mountedRef.current = false
+      loadReqIdRef.current += 1
+      presetsReqIdRef.current += 1
+    }
   }, [loadStudies])
 
   useEffect(() => {
@@ -123,7 +148,7 @@ export function StudiesPage() {
     setVisitText('基线')
     setCreateError('')
     setCreateOpen(true)
-    if (presets.length === 0) {
+    if (presets.length === 0 && !presetsLoading) {
       void loadPresets()
     }
   }
@@ -169,12 +194,23 @@ export function StudiesPage() {
         preset_id: presetId || null,
         visit_template: parsedVisitsPreview,
       })
+      if (!mountedRef.current) {
+        return
+      }
+      // Invalidate any in-flight loadStudies() so it cannot overwrite the newly created study
+      loadReqIdRef.current += 1
+      setLoading(false)
       setStudies((prev) => [created, ...prev])
       setCreateOpen(false)
     } catch (err) {
+      if (!mountedRef.current) {
+        return
+      }
       setCreateError(getErrorMessage(err, '创建课题失败，请重试'))
     } finally {
-      setCreating(false)
+      if (mountedRef.current) {
+        setCreating(false)
+      }
     }
   }
 
@@ -191,12 +227,23 @@ export function StudiesPage() {
     setDeleteError('')
     try {
       await api.deleteStudy(deleteTarget.id)
+      if (!mountedRef.current) {
+        return
+      }
+      // Invalidate any in-flight loadStudies() so it cannot resurrect the deleted study
+      loadReqIdRef.current += 1
+      setLoading(false)
       setStudies((prev) => prev.filter((item) => item.id !== deleteTarget.id))
       setDeleteTarget(null)
     } catch (err) {
+      if (!mountedRef.current) {
+        return
+      }
       setDeleteError(getErrorMessage(err, '删除课题失败，请重试'))
     } finally {
-      setDeleting(false)
+      if (mountedRef.current) {
+        setDeleting(false)
+      }
     }
   }
 
@@ -417,12 +464,9 @@ export function StudiesPage() {
               </h2>
               <button
                 type="button"
-                onClick={() => {
-                  if (!creating) {
-                    setCreateOpen(false)
-                  }
-                }}
-                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+                onClick={() => setCreateOpen(false)}
+                disabled={creating}
+                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-100 hover:text-slate-600 disabled:cursor-not-allowed disabled:opacity-50"
                 aria-label="关闭"
               >
                 <X className="h-5 w-5" />
@@ -624,6 +668,7 @@ export function StudiesPage() {
             <div className="mt-5 flex items-center justify-end gap-2">
               <button
                 type="button"
+                autoFocus
                 onClick={() => setDeleteTarget(null)}
                 disabled={deleting}
                 className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"

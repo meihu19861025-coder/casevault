@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
-import { BrowserRouter, Link, Route, Routes } from 'react-router-dom'
+import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router-dom'
 import { api, ApiError, setOnUnauthorized } from './api/client'
 import { Layout } from './components/Layout'
 import { PasscodeGate } from './components/PasscodeGate'
@@ -157,7 +157,7 @@ export default function App() {
           <Route path="/studies/:studyId/schema" element={<StudySchemaPage />} />
           <Route path="/visits/:visitId" element={<VisitPlaceholder />} />
           <Route path="/settings" element={<SettingsPlaceholder />} />
-          <Route path="*" element={<StudiesPage />} />
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
     </BrowserRouter>

@@ -41,6 +41,19 @@ export class ApiError extends Error {
   }
 }
 
+export function getErrorMessage(
+  err: unknown,
+  fallback = '操作失败，请重试',
+): string {
+  if (err instanceof ApiError) {
+    return err.detail
+  }
+  if (err instanceof Error && err.message) {
+    return err.message
+  }
+  return fallback
+}
+
 let unauthorizedHandler: (() => void) | null = null
 
 export function setOnUnauthorized(handler: (() => void) | null): void {
