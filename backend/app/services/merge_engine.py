@@ -7,30 +7,44 @@ import re
 import sqlite3
 from typing import Any
 
-_NUMBER_RE = re.compile(r"([+-]?(?:\d+(?:\.\d+)?|\.\d+))")
-_DATE_RE = re.compile(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?")
+_NUMBER_RE = re.compile(r"([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)")
+_DATE_RE = re.compile(
+    r"(?<!\d)(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})(?!\d)\s*日?"
+)
 _COMPACT_DATE_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
 _MULTI_SPLIT_RE = re.compile(r"[,，;；|/、\n]+")
 _VALID_CONFIDENCE = {"high", "medium", "low"}
+_MAX_SCI_EXP = 30
+
+
+def _coerce_items(raw_value: Any) -> list[Any]:
+    """Extract raw items from a Python collection, JSON array string, or delimited string."""
+    if raw_value is None:
+        return []
+    if isinstance(raw_value, (list, tuple, set)):
+        return list(raw_value)
+    if isinstance(raw_value, str):
+        text = raw_value.strip()
+        if not text:
+            return []
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list):
+                    return parsed
+            except json.JSONDecodeError:
+                pass
+        return _MULTI_SPLIT_RE.split(text)
+    return [str(raw_value)]
 
 
 def _parse_options(options: str | list[str] | None) -> list[str]:
     """Parse CRF field options from a JSON array string, delimited string, or list."""
-    if options is None:
-        return []
-    if isinstance(options, list):
-        return [str(o).strip() for o in options if str(o).strip()]
-    text = str(options).strip()
-    if not text:
-        return []
-    if text.startswith("["):
-        try:
-            parsed = json.loads(text)
-            if isinstance(parsed, list):
-                return [str(o).strip() for o in parsed if str(o).strip()]
-        except json.JSONDecodeError:
-            pass
-    return [part.strip() for part in _MULTI_SPLIT_RE.split(text) if part.strip()]
+    return [
+        str(item).strip()
+        for item in _coerce_items(options)
+        if item is not None and str(item).strip()
+    ]
 
 
 def _match_option(value: str, option_list: list[str]) -> str:
@@ -56,27 +70,42 @@ def _classify_decimal(text: str) -> tuple[str, Decimal | None]:
     return ("finite", dec)
 
 
+def _format_decimal_plain(dec: Decimal) -> str:
+    """Format a finite Decimal without scientific notation while preserving zero cleanly."""
+    if dec == 0:
+        return "0"
+    if abs(dec.adjusted()) > _MAX_SCI_EXP:
+        return str(dec)
+    return format(dec.normalize(), "f")
+
+
 def _normalize_number(raw_value: Any) -> str | None:
+    """Extract and normalize a finite numeric token, expanding scientific notation."""
     if isinstance(raw_value, bool):
         return None
     text = str(raw_value).strip()
     if not text:
         return None
-    kind, _ = _classify_decimal(text)
+    kind, dec = _classify_decimal(text)
     if kind == "nonfinite":
         return None
+    if kind == "finite" and dec is not None:
+        return _format_decimal_plain(dec) if ("e" in text or "E" in text) else text
     cleaned = text.replace(",", "")
     match = _NUMBER_RE.search(cleaned)
     if not match:
         return None
     token = match.group(1)
-    token_kind, _ = _classify_decimal(token)
-    if token_kind != "finite":
+    token_kind, token_dec = _classify_decimal(token)
+    if token_kind != "finite" or token_dec is None:
         return None
+    if "e" in token or "E" in token:
+        return _format_decimal_plain(token_dec)
     return token
 
 
 def _normalize_date(raw_value: Any) -> str | None:
+    """Parse common date formats into ISO YYYY-MM-DD if valid on the calendar."""
     text = str(raw_value).strip()
     if not text:
         return None
@@ -91,26 +120,9 @@ def _normalize_date(raw_value: Any) -> str | None:
     return parsed.isoformat()
 
 
-def _extract_raw_list(raw_value: Any) -> list[Any]:
-    if isinstance(raw_value, (list, tuple, set)):
-        return list(raw_value)
-    if isinstance(raw_value, str):
-        text = raw_value.strip()
-        if not text:
-            return []
-        if text.startswith("["):
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, list):
-                    return parsed
-            except json.JSONDecodeError:
-                pass
-        return _MULTI_SPLIT_RE.split(text)
-    return [str(raw_value)]
-
-
 def _normalize_multiselect(raw_value: Any, option_list: list[str]) -> str | None:
-    raw_items = _extract_raw_list(raw_value)
+    """Normalize multiselect items into a deduplicated JSON array string."""
+    raw_items = _coerce_items(raw_value)
     seen: set[str] = set()
     normalized: list[str] = []
     for item in raw_items:
@@ -181,8 +193,8 @@ def values_equivalent(field_type: str, left: str, right: str) -> bool:
         return left_s == right_s
 
     if field_type == "multiselect":
-        left_items = {str(x).strip().casefold() for x in _extract_raw_list(left_s) if str(x).strip()}
-        right_items = {str(x).strip().casefold() for x in _extract_raw_list(right_s) if str(x).strip()}
+        left_items = {str(x).strip().casefold() for x in _coerce_items(left_s) if str(x).strip()}
+        right_items = {str(x).strip().casefold() for x in _coerce_items(right_s) if str(x).strip()}
         return left_items == right_items
 
     return left_s.casefold() == right_s.casefold()
@@ -194,6 +206,7 @@ def _get_visit_and_fields(
     *,
     active_only: bool = True,
 ) -> tuple[sqlite3.Row, dict[str, sqlite3.Row], dict[int, sqlite3.Row]]:
+    """Fetch the visit record (with study_id) and lookup maps of CRF fields."""
     visit = conn.execute(
         """
         SELECT v.id, v.status, p.study_id
@@ -220,8 +233,15 @@ def _resolve_field(
     by_key: dict[str, sqlite3.Row],
     by_id: dict[int, sqlite3.Row],
 ) -> sqlite3.Row | None:
-    if "field_id" in item and item["field_id"] is not None:
-        return by_id.get(int(item["field_id"]))
+    """Resolve a CRF field row by field_id (rejecting bool/non-int) or fallback field_key."""
+    raw_id = item.get("field_id")
+    if raw_id is not None and not isinstance(raw_id, bool):
+        try:
+            parsed_id = int(raw_id)
+        except (TypeError, ValueError):
+            parsed_id = None
+        if parsed_id is not None:
+            return by_id.get(parsed_id)
     field_key = item.get("field_key")
     if field_key is not None:
         return by_key.get(str(field_key))
@@ -237,6 +257,13 @@ def merge_extracted_into_db(
 ) -> dict[str, int]:
     """Merge AI-extracted field items from a visit image into field_values, recording conflicts."""
     visit, by_key, by_id = _get_visit_and_fields(conn, visit_id, active_only=True)
+    image_exists = conn.execute(
+        "SELECT 1 FROM visit_images WHERE id = ? AND visit_id = ?",
+        (image_id, visit_id),
+    ).fetchone()
+    if image_exists is None:
+        raise ValueError(f"Image {image_id} not found for visit {visit_id}")
+
     counts = {"filled": 0, "conflicts": 0, "skipped": 0}
 
     for item in extracted:
@@ -326,17 +353,18 @@ def save_manual_values(
 ) -> int:
     """Save manual field edits, overriding AI provenance and clearing any pending conflicts."""
     _, by_key, by_id = _get_visit_and_fields(conn, visit_id, active_only=False)
-    saved = 0
 
+    prepared: list[tuple[int, str]] = []
     for item in updates:
         field = _resolve_field(item, by_key, by_id)
         if field is None:
             raise ValueError(f"CRF field not found for update: {item}")
 
-        raw_val = item.get("value")
-        norm_val = normalize_value(field["field_type"], raw_val, field["options"])
+        norm_val = normalize_value(field["field_type"], item.get("value"), field["options"])
         value_to_save = "" if norm_val is None else norm_val
+        prepared.append((field["id"], value_to_save))
 
+    for field_id, value_to_save in prepared:
         conn.execute(
             """
             INSERT INTO field_values (
@@ -357,18 +385,17 @@ def save_manual_values(
                 conflict_evidence = '',
                 updated_at = datetime('now', 'localtime')
             """,
-            (visit_id, field["id"], value_to_save),
+            (visit_id, field_id, value_to_save),
         )
-        saved += 1
 
-    if saved > 0:
+    if prepared:
         conn.execute(
             "UPDATE visits SET updated_at = datetime('now', 'localtime') WHERE id = ?",
             (visit_id,),
         )
 
     conn.commit()
-    return saved
+    return len(prepared)
 
 
 def resolve_field_conflict(

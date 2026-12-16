@@ -73,6 +73,12 @@ def test_normalize_value_number():
     assert normalize_value("number", float("nan")) is None
     assert normalize_value("number", float("inf")) is None
     assert normalize_value("number", "NaN") is None
+    assert normalize_value("number", True) is None
+    assert normalize_value("number", False) is None
+    assert normalize_value("number", 0.00005) == "0.00005"
+    assert normalize_value("number", "1.5e-3") == "0.0015"
+    assert normalize_value("number", "1.5e-3 mg/L") == "0.0015"
+    assert normalize_value("number", "2e3") == "2000"
 
 
 def test_normalize_value_date():
@@ -83,6 +89,7 @@ def test_normalize_value_date():
     assert normalize_value("date", "2026.1.9") == "2026-01-09"
     assert normalize_value("date", "2026-02-30") is None
     assert normalize_value("date", "2026-13-01") is None
+    assert normalize_value("date", "2026-03-012") is None
     assert normalize_value("date", "待查") is None
     assert normalize_value("date", None) is None
 
@@ -415,3 +422,163 @@ def test_save_manual_values_overrides_ai_and_clears_conflict(temp_data_dir):
         assert cc_row["source_image_id"] is None
         assert cc_row["confidence"] == ""
         assert cc_row["evidence"] == ""
+
+
+def test_inactive_field_skipped_by_merge_but_writable_manually_and_refill_empty(temp_data_dir):
+    from app.db import get_connection
+    from app.services.merge_engine import merge_extracted_into_db, save_manual_values
+
+    ctx = _seed_study_visit_images(temp_data_dir)
+    study_id = ctx["study_id"]
+    visit_id = ctx["visit_id"]
+    img1_id = ctx["img1_id"]
+    img2_id = ctx["img2_id"]
+    alt_id = ctx["fields"]["alt"]
+
+    with get_connection() as conn:
+        inactive_id = conn.execute(
+            """
+            INSERT INTO crf_fields (study_id, field_key, label, field_type, is_active, sort_order)
+            VALUES (?, 'archived_note', '归档备注', 'text', 0, 99)
+            """,
+            (study_id,),
+        ).lastrowid
+        conn.commit()
+
+        # Inactive field and invalid/bool field_ids are skipped safely
+        summary1 = merge_extracted_into_db(
+            conn,
+            visit_id=visit_id,
+            image_id=img1_id,
+            extracted=[
+                {"field_key": "archived_note", "value": "不应写入", "confidence": "high"},
+                {"field_id": True, "field_key": "alt", "value": "33"},
+                {"field_id": "bad-id", "value": "123"},
+            ],
+        )
+        assert summary1 == {"filled": 1, "conflicts": 0, "skipped": 2}
+        assert (
+            conn.execute(
+                "SELECT 1 FROM field_values WHERE visit_id = ? AND field_id = ?",
+                (visit_id, inactive_id),
+            ).fetchone()
+            is None
+        )
+
+        # Inactive field is still writable by save_manual_values
+        saved = save_manual_values(
+            conn,
+            visit_id=visit_id,
+            updates=[
+                {"field_id": inactive_id, "value": "手动补充"},
+                {"field_id": alt_id, "value": ""},
+            ],
+        )
+        assert saved == 2
+        assert (
+            conn.execute(
+                "SELECT value FROM field_values WHERE visit_id = ? AND field_id = ?",
+                (visit_id, inactive_id),
+            ).fetchone()["value"]
+            == "手动补充"
+        )
+
+        # Re-filling an empty value == "" row via merge_extracted_into_db
+        summary2 = merge_extracted_into_db(
+            conn,
+            visit_id=visit_id,
+            image_id=img2_id,
+            extracted=[{"field_key": "alt", "value": "41", "confidence": "medium", "evidence": "e2"}],
+        )
+        assert summary2 == {"filled": 1, "conflicts": 0, "skipped": 0}
+        alt_row = conn.execute(
+            "SELECT * FROM field_values WHERE visit_id = ? AND field_id = ?",
+            (visit_id, alt_id),
+        ).fetchone()
+        assert alt_row["value"] == "41"
+        assert alt_row["source"] == "ai"
+        assert alt_row["source_image_id"] == img2_id
+
+
+def test_validation_and_error_paths(temp_data_dir):
+    from app.db import get_connection
+    from app.services.merge_engine import (
+        merge_extracted_into_db,
+        resolve_field_conflict,
+        save_manual_values,
+    )
+
+    ctx = _seed_study_visit_images(temp_data_dir)
+    study_id = ctx["study_id"]
+    visit_id = ctx["visit_id"]
+    img1_id = ctx["img1_id"]
+    alt_id = ctx["fields"]["alt"]
+
+    with get_connection() as conn:
+        # Second visit + image to test cross-visit image_id rejection
+        patient2_id = conn.execute(
+            "INSERT INTO patients (study_id, case_code) VALUES (?, ?)",
+            (study_id, "CASE-002"),
+        ).lastrowid
+        visit2_id = conn.execute(
+            "INSERT INTO visits (patient_id, visit_name) VALUES (?, ?)",
+            (patient2_id, "基线"),
+        ).lastrowid
+        other_img_id = conn.execute(
+            "INSERT INTO visit_images (visit_id, file_path) VALUES (?, ?)",
+            (visit2_id, "uploads/other.jpg"),
+        ).lastrowid
+        conn.commit()
+
+        # Nonexistent visit_id
+        with pytest.raises(ValueError, match="Visit 999999 not found"):
+            merge_extracted_into_db(conn, visit_id=999999, image_id=img1_id, extracted=[])
+        with pytest.raises(ValueError, match="Visit 999999 not found"):
+            save_manual_values(conn, visit_id=999999, updates=[])
+
+        # Cross-visit or nonexistent image_id
+        with pytest.raises(ValueError, match="not found for visit"):
+            merge_extracted_into_db(
+                conn,
+                visit_id=visit_id,
+                image_id=other_img_id,
+                extracted=[{"field_key": "alt", "value": "50"}],
+            )
+        with pytest.raises(ValueError, match="not found for visit"):
+            merge_extracted_into_db(
+                conn,
+                visit_id=visit_id,
+                image_id=999999,
+                extracted=[{"field_key": "alt", "value": "50"}],
+            )
+
+        # Atomic pre-validation in save_manual_values: item 1 valid, item 2 nonexistent -> zero writes
+        with pytest.raises(ValueError, match="CRF field not found"):
+            save_manual_values(
+                conn,
+                visit_id=visit_id,
+                updates=[
+                    {"field_id": alt_id, "value": "66"},
+                    {"field_id": 999999, "value": "nope"},
+                ],
+            )
+        assert (
+            conn.execute(
+                "SELECT 1 FROM field_values WHERE visit_id = ? AND field_id = ?",
+                (visit_id, alt_id),
+            ).fetchone()
+            is None
+        )
+
+        # resolve_field_conflict: missing field_values row
+        with pytest.raises(ValueError, match="Field value not found"):
+            resolve_field_conflict(
+                conn, visit_id=visit_id, field_id=alt_id, action="accept_conflict"
+            )
+
+        # resolve_field_conflict: row exists without pending conflict
+        save_manual_values(conn, visit_id=visit_id, updates=[{"field_id": alt_id, "value": "66"}])
+        with pytest.raises(ValueError, match="No pending conflict"):
+            resolve_field_conflict(
+                conn, visit_id=visit_id, field_id=alt_id, action="accept_conflict"
+            )
