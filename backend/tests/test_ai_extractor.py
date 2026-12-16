@@ -89,6 +89,22 @@ def test_parse_ai_json_response_strips_prose_around_unfenced_json() -> None:
     ]
 
 
+def test_parse_ai_json_response_strips_prose_around_unfenced_json_arrays() -> None:
+    single = '提取结果：[{"field_key": "alt", "value": "45"}]'
+    assert parse_ai_json_response(single) == [
+        {"field_key": "alt", "value": "45", "confidence": "", "evidence": ""}
+    ]
+
+    multi = (
+        '提取结果如下：[{"field_key": "alt", "value": "45", "confidence": "high", "evidence": "ALT 45"}, '
+        '{"field_key": "ast", "value": "38", "confidence": "medium", "evidence": "AST 38"}] 请核对。'
+    )
+    assert parse_ai_json_response(multi) == [
+        {"field_key": "alt", "value": "45", "confidence": "high", "evidence": "ALT 45"},
+        {"field_key": "ast", "value": "38", "confidence": "medium", "evidence": "AST 38"},
+    ]
+
+
 def test_build_user_prompt_formats_field_metadata() -> None:
     prompt = build_user_prompt(
         [
@@ -231,7 +247,18 @@ def test_extract_from_image_handles_list_content_parts() -> None:
     ]
 
 
-@pytest.mark.parametrize("choices_payload", [[], None, [{"message": {}}], [{"message": {"content": ""}}]])
+@pytest.mark.parametrize(
+    "choices_payload",
+    [
+        [],
+        None,
+        [None],
+        [{"message": {}}],
+        [{"message": {"content": ""}}],
+        [{"message": {"content": None}}],
+        [{"message": {"content": {}}}],
+    ],
+)
 def test_extract_from_image_empty_or_malformed_choices_raises_502(choices_payload: object) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"choices": choices_payload})
@@ -248,8 +275,14 @@ def test_extract_from_image_empty_or_malformed_choices_raises_502(choices_payloa
     assert exc_info.value.http_status == 502
 
 
-@pytest.mark.parametrize("bad_url", ["", "   ", "ftp://api.example.com/v1", "not-a-url", "file:///etc/passwd"])
+@pytest.mark.parametrize(
+    "bad_url",
+    ["", "   ", "ftp://api.example.com/v1", "not-a-url", "file:///etc/passwd", "http://:8080"],
+)
 def test_extract_from_image_invalid_base_url_raises_400(bad_url: str) -> None:
+    def fail_if_called(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Unexpected HTTP call to {request.url}")
+
     with pytest.raises(AIExtractionError) as exc_info:
         extract_from_image(
             base_url=bad_url,
@@ -257,8 +290,71 @@ def test_extract_from_image_invalid_base_url_raises_400(bad_url: str) -> None:
             model_name="gpt-4o",
             fields=[],
             data_url="data:image/jpeg;base64,AAAA",
+            transport=httpx.MockTransport(fail_if_called),
         )
     assert exc_info.value.http_status == 400
+
+
+@pytest.mark.parametrize(
+    "bad_data_url",
+    ["", "   ", "https://example.com/image.png", "data:text/plain;base64,AAAA"],
+)
+def test_extract_from_image_invalid_data_url_raises_400(bad_data_url: str) -> None:
+    def fail_if_called(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(f"Unexpected HTTP call to {request.url}")
+
+    with pytest.raises(AIExtractionError) as exc_info:
+        extract_from_image(
+            base_url="https://api.example.com/v1",
+            api_key="sk-test",
+            model_name="gpt-4o",
+            fields=[],
+            data_url=bad_data_url,
+            transport=httpx.MockTransport(fail_if_called),
+        )
+    assert exc_info.value.http_status == 400
+
+
+def test_extract_from_image_omits_auth_header_when_api_key_empty() -> None:
+    captured_headers: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_headers.update(dict(request.headers))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": '{"fields": []}'}}]},
+        )
+
+    _, parsed = extract_from_image(
+        base_url="http://localhost:11434/v1",
+        api_key="   ",
+        model_name="qwen2.5vl",
+        fields=[],
+        data_url="data:image/jpeg;base64,AAAA",
+        transport=httpx.MockTransport(handler),
+    )
+    assert parsed == []
+    assert "authorization" not in {k.lower() for k in captured_headers}
+
+
+@pytest.mark.parametrize("status_code", [200, 502])
+def test_extract_from_image_non_json_html_response_raises_502(status_code: int) -> None:
+    html = "<html><body><h1>Bad Gateway</h1></body></html>"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status_code, text=html, headers={"content-type": "text/html"})
+
+    with pytest.raises(AIExtractionError) as exc_info:
+        extract_from_image(
+            base_url="https://api.example.com/v1",
+            api_key="sk-test",
+            model_name="gpt-4o",
+            fields=[],
+            data_url="data:image/jpeg;base64,AAAA",
+            transport=httpx.MockTransport(handler),
+        )
+    assert exc_info.value.http_status == 502
+    assert exc_info.value.raw_response == html
 
 
 @pytest.mark.parametrize("bad_model", ["", "   "])

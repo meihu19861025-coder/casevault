@@ -115,18 +115,42 @@ def build_user_prompt(fields: Iterable[Any]) -> str:
 
 
 def _strip_json_fences(text: str) -> str:
-    """Extract JSON content from Markdown fences or surrounding explanatory prose."""
+    """Strip outer Markdown code fences if present."""
     stripped = (text or "").strip()
     match = _CODE_FENCE_RE.search(stripped)
     if match:
         return match.group(1).strip()
-    if stripped.startswith("["):
-        return stripped
-    start = stripped.find("{")
-    end = stripped.rfind("}")
-    if start != -1 and end > start:
-        return stripped[start : end + 1].strip()
     return stripped
+
+
+def _decode_json_payload(cleaned: str, raw_text: str) -> dict[str, Any] | list[Any]:
+    """Decode a JSON object or array, scanning candidate '{'/'[' offsets if prose surrounds it."""
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        decoder = json.JSONDecoder()
+        for idx, ch in enumerate(cleaned):
+            if ch not in "{[":
+                continue
+            try:
+                obj, _ = decoder.raw_decode(cleaned, idx)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, (dict, list)):
+                return obj
+        raise AIExtractionError(
+            f"模型返回内容不是合法的 JSON：{exc.msg}",
+            http_status=502,
+            raw_response=raw_text,
+        ) from exc
+
+    if not isinstance(parsed, (dict, list)):
+        raise AIExtractionError(
+            "模型返回的 JSON 结构不受支持，应包含 fields 数组",
+            http_status=502,
+            raw_response=raw_text,
+        )
+    return parsed
 
 
 def _normalize_parsed_items(items: list[Any]) -> list[dict[str, Any]]:
@@ -162,26 +186,7 @@ def parse_ai_json_response(raw_text: str) -> list[dict[str, Any]]:
             http_status=502,
             raw_response=raw_text or "",
         )
-    try:
-        parsed = json.loads(cleaned)
-    except json.JSONDecodeError as exc:
-        start = cleaned.find("{")
-        end = cleaned.rfind("}")
-        if start != -1 and end > start:
-            try:
-                parsed = json.loads(cleaned[start : end + 1])
-            except json.JSONDecodeError as inner_exc:
-                raise AIExtractionError(
-                    f"模型返回内容不是合法的 JSON：{inner_exc.msg}",
-                    http_status=502,
-                    raw_response=raw_text,
-                ) from inner_exc
-        else:
-            raise AIExtractionError(
-                f"模型返回内容不是合法的 JSON：{exc.msg}",
-                http_status=502,
-                raw_response=raw_text,
-            ) from exc
+    parsed = _decode_json_payload(cleaned, raw_text)
 
     if isinstance(parsed, dict):
         if "fields" in parsed:
@@ -227,7 +232,7 @@ def _chat_completions_url(base_url: str) -> str:
         raise AIExtractionError("请先配置模型服务的 Base URL", http_status=400)
 
     parsed = urlparse(cleaned)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise AIExtractionError(
             "模型服务 Base URL 必须以 http:// 或 https:// 开头且包含有效域名",
             http_status=400,
@@ -400,8 +405,8 @@ def extract_from_image(
 ) -> tuple[str, list[dict[str, Any]]]:
     """Call an OpenAI-compatible vision model to extract structured CRF fields from an image."""
     cleaned_data_url = (data_url or "").strip()
-    if not cleaned_data_url:
-        raise AIExtractionError("图片 Data URL 不能为空", http_status=400)
+    if not cleaned_data_url or not cleaned_data_url.startswith("data:image/"):
+        raise AIExtractionError("图片必须为有效的 image Data URL", http_status=400)
 
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
