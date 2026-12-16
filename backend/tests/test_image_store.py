@@ -8,6 +8,7 @@ from PIL import Image
 import pytest
 
 from app.config import MAX_UPLOAD_BYTES
+from app.services import image_store
 from app.services.image_store import (
     ImageValidationError,
     delete_image_file,
@@ -25,6 +26,12 @@ def _make_jpeg_with_exif_orientation(width: int, height: int, orientation: int) 
     exif[0x0112] = orientation
     buf = BytesIO()
     img.save(buf, format="JPEG", exif=exif.tobytes())
+    return buf.getvalue()
+
+
+def _make_rgb_jpeg_bytes(width: int = 50, height: int = 50) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (width, height), (0, 128, 255)).save(buf, format="JPEG")
     return buf.getvalue()
 
 
@@ -63,6 +70,19 @@ def test_save_uploaded_image_fixes_exif_orientation_and_resizes_and_data_url(
     assert data_url.startswith("data:image/jpeg;base64,")
     decoded = base64.b64decode(data_url.split(",", 1)[1])
     assert decoded == saved_path.read_bytes()
+
+
+def test_save_uploaded_image_does_not_upscale_small_images(temp_data_dir: Path) -> None:
+    small_raw = _make_rgb_jpeg_bytes(300, 200)
+    rel_path = save_uploaded_image(
+        raw_bytes=small_raw,
+        content_type="image/jpeg",
+        study_id=1,
+        visit_id=1,
+        max_image_edge=2048,
+    )
+    with Image.open(resolve_image_path(rel_path)) as out_img:
+        assert out_img.size == (300, 200)
 
 
 def test_save_uploaded_image_handles_rgba_png_webp_palette_and_grayscale(
@@ -111,7 +131,7 @@ def test_save_uploaded_image_handles_rgba_png_webp_palette_and_grayscale(
     with Image.open(resolve_image_path(rel_gray)) as out_gray:
         assert out_gray.mode == "RGB"
 
-    # Palette P with transparency
+    # Palette P with transparency -> transparent corner pixels composited near white
     pal_img = Image.new("RGBA", (32, 32), (0, 0, 0, 0)).convert("P")
     pal_buf = BytesIO()
     pal_img.save(pal_buf, format="PNG", transparency=0)
@@ -123,12 +143,15 @@ def test_save_uploaded_image_handles_rgba_png_webp_palette_and_grayscale(
     )
     with Image.open(resolve_image_path(rel_pal)) as out_pal:
         assert out_pal.mode == "RGB"
+        r, g, b = out_pal.getpixel((0, 0))
+        assert r >= 245 and g >= 245 and b >= 245
 
 
-def test_save_uploaded_image_rejects_invalid_inputs(temp_data_dir: Path) -> None:
-    valid_buf = BytesIO()
-    Image.new("RGB", (32, 32), (255, 0, 0)).save(valid_buf, format="JPEG")
-    valid_bytes = valid_buf.getvalue()
+def test_save_uploaded_image_rejects_invalid_inputs_and_pixel_limit(
+    temp_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    valid_bytes = _make_rgb_jpeg_bytes(32, 32)
 
     with pytest.raises(ImageValidationError):
         save_uploaded_image(
@@ -162,8 +185,53 @@ def test_save_uploaded_image_rejects_invalid_inputs(temp_data_dir: Path) -> None
             visit_id=1,
         )
 
+    # Pixel limit / decompression bomb guard
+    png_buf = BytesIO()
+    Image.new("RGB", (200, 200), (10, 20, 30)).save(png_buf, format="PNG")
+    monkeypatch.setattr(image_store, "MAX_IMAGE_PIXELS", 10_000)
+    with pytest.raises(ImageValidationError, match="图片像素尺寸过大"):
+        save_uploaded_image(
+            raw_bytes=png_buf.getvalue(),
+            content_type="image/png",
+            study_id=1,
+            visit_id=1,
+        )
 
-def test_resolve_image_path_blocks_traversal_and_delete_helpers_clean_up(
+
+@pytest.mark.parametrize("bad_id", [0, -1, True])
+def test_invalid_study_or_visit_ids_raise_validation_error(
+    temp_data_dir: Path,
+    bad_id: int | bool,
+) -> None:
+    valid_bytes = _make_rgb_jpeg_bytes(32, 32)
+
+    with pytest.raises(ImageValidationError):
+        save_uploaded_image(
+            raw_bytes=valid_bytes,
+            content_type="image/jpeg",
+            study_id=bad_id,
+            visit_id=1,
+        )
+
+    with pytest.raises(ImageValidationError):
+        save_uploaded_image(
+            raw_bytes=valid_bytes,
+            content_type="image/jpeg",
+            study_id=1,
+            visit_id=bad_id,
+        )
+
+    with pytest.raises(ImageValidationError):
+        delete_study_uploads(bad_id)
+
+    with pytest.raises(ImageValidationError):
+        delete_visit_uploads(bad_id, 1)
+
+    with pytest.raises(ImageValidationError):
+        delete_visit_uploads(1, bad_id)
+
+
+def test_resolve_image_path_blocks_traversal_windows_paths_and_delete_helpers_clean_up(
     temp_data_dir: Path,
 ) -> None:
     for bad_path in [
@@ -174,15 +242,19 @@ def test_resolve_image_path_blocks_traversal_and_delete_helpers_clean_up(
         "../../etc/passwd",
         "1/2/../../../secret.txt",
         "/etc/passwd",
+        "C:foo.jpg",
+        "C:\\Windows\\win.ini",
+        "\\\\server\\share\\a.jpg",
+        "..\\..\\secret.jpg",
         str(temp_data_dir),
     ]:
         with pytest.raises(ImageValidationError):
             resolve_image_path(bad_path)
 
-    buf = BytesIO()
-    Image.new("RGB", (50, 50), (0, 128, 255)).save(buf, format="JPEG")
-    raw = buf.getvalue()
+    with pytest.raises(ImageValidationError):
+        image_file_to_data_url("999/999/missing.jpg")
 
+    raw = _make_rgb_jpeg_bytes(50, 50)
     rel1 = save_uploaded_image(raw_bytes=raw, content_type="image/jpeg", study_id=7, visit_id=10)
     rel2 = save_uploaded_image(raw_bytes=raw, content_type="image/jpeg", study_id=7, visit_id=10)
     rel3 = save_uploaded_image(raw_bytes=raw, content_type="image/jpeg", study_id=7, visit_id=11)
@@ -195,6 +267,8 @@ def test_resolve_image_path_blocks_traversal_and_delete_helpers_clean_up(
     # Delete single file
     delete_image_file(rel1)
     assert not p1.exists()
+    with pytest.raises(ImageValidationError):
+        image_file_to_data_url(rel1)
     # Deleting again should be safe
     delete_image_file(rel1)
     assert p2.is_file()
