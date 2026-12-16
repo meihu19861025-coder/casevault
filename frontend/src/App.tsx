@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
 import { BrowserRouter, Route, Routes } from 'react-router-dom'
 import { api, ApiError, setOnUnauthorized } from './api/client'
@@ -34,12 +34,17 @@ function SettingsPlaceholder() {
 export default function App() {
   const [authState, setAuthState] = useState<AuthState>('checking')
   const [bootError, setBootError] = useState('')
+  const sessionReqIdRef = useRef(0)
 
   const checkSession = useCallback(async () => {
+    const reqId = ++sessionReqIdRef.current
     setAuthState('checking')
     setBootError('')
     try {
       const health = await api.getHealth()
+      if (reqId !== sessionReqIdRef.current) {
+        return
+      }
       if (!health.passcode_required) {
         setAuthState('authenticated')
         return
@@ -47,8 +52,14 @@ export default function App() {
       // Verify whether existing HTTP-only cookie or stored token is valid
       try {
         await api.getSettings()
+        if (reqId !== sessionReqIdRef.current) {
+          return
+        }
         setAuthState('authenticated')
       } catch (err) {
+        if (reqId !== sessionReqIdRef.current) {
+          return
+        }
         if (err instanceof ApiError && err.status === 401) {
           setAuthState('locked')
           return
@@ -56,6 +67,9 @@ export default function App() {
         throw err
       }
     } catch (err) {
+      if (reqId !== sessionReqIdRef.current) {
+        return
+      }
       const msg =
         err instanceof ApiError ? err.detail : '无法连接后端服务，请确认服务已启动'
       setBootError(msg)
@@ -65,6 +79,7 @@ export default function App() {
 
   useEffect(() => {
     setOnUnauthorized(() => {
+      sessionReqIdRef.current += 1
       setAuthState('locked')
     })
     return () => {
@@ -74,6 +89,9 @@ export default function App() {
 
   useEffect(() => {
     void checkSession()
+    return () => {
+      sessionReqIdRef.current += 1
+    }
   }, [checkSession])
 
   if (authState === 'checking') {

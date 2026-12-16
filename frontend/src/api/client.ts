@@ -154,8 +154,8 @@ export const api = {
     return res
   },
 
-  getNetworkInfo(): Promise<NetworkInfo> {
-    return request<NetworkInfo>('/api/network-info')
+  getNetworkInfo(signal?: AbortSignal): Promise<NetworkInfo> {
+    return request<NetworkInfo>('/api/network-info', { signal })
   },
 
   getSettings(): Promise<AppSettings> {
@@ -407,9 +407,15 @@ export const api = {
     const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i)
     const asciiMatch = disposition.match(/filename="([^"]+)"/i)
     const fallbackExt = params?.format ?? 'xlsx'
-    const filename = utf8Match
-      ? decodeURIComponent(utf8Match[1])
-      : asciiMatch?.[1] ?? `study_${studyId}.${fallbackExt}`
+    const fallbackName = asciiMatch?.[1] ?? `study_${studyId}.${fallbackExt}`
+    let filename = fallbackName
+    if (utf8Match?.[1]) {
+      try {
+        filename = decodeURIComponent(utf8Match[1])
+      } catch {
+        filename = fallbackName
+      }
+    }
 
     const blob = await res.blob()
     const blobUrl = URL.createObjectURL(blob)
@@ -417,8 +423,11 @@ export const api = {
     anchor.href = blobUrl
     anchor.download = filename
     document.body.appendChild(anchor)
-    anchor.click()
-    anchor.remove()
-    URL.revokeObjectURL(blobUrl)
+    try {
+      anchor.click()
+    } finally {
+      anchor.remove()
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000)
+    }
   },
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Check, Copy, RefreshCw, Smartphone, Wifi, X } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
 import { api, ApiError } from '../api/client'
@@ -25,31 +25,75 @@ export function QrConnectModal({ open, onClose, targetPath }: QrConnectModalProp
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [copied, setCopied] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
+  const abortControllerRef = useRef<AbortController | null>(null)
+  const requestIdRef = useRef(0)
 
-  const loadNetworkInfo = async () => {
+  const clearCopyTimer = useCallback(() => {
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = null
+    }
+  }, [])
+
+  const markCopied = useCallback(() => {
+    clearCopyTimer()
+    setCopied(true)
+    copyTimerRef.current = window.setTimeout(() => {
+      setCopied(false)
+      copyTimerRef.current = null
+    }, 2000)
+  }, [clearCopyTimer])
+
+  const loadNetworkInfo = useCallback(async () => {
+    abortControllerRef.current?.abort()
+    const controller = new AbortController()
+    abortControllerRef.current = controller
+    const reqId = ++requestIdRef.current
+
     setLoading(true)
     setError('')
     try {
-      const data = await api.getNetworkInfo()
+      const data = await api.getNetworkInfo(controller.signal)
+      if (reqId !== requestIdRef.current || controller.signal.aborted) {
+        return
+      }
       setInfo(data)
       const firstUrl = data.urls[0] ?? data.local_url
       setSelectedBaseUrl(firstUrl)
     } catch (err) {
+      if (reqId !== requestIdRef.current || controller.signal.aborted) {
+        return
+      }
       const msg =
         err instanceof ApiError ? err.detail : '无法获取局域网地址信息，请检查服务是否运行'
       setError(msg)
     } finally {
-      setLoading(false)
+      if (reqId === requestIdRef.current && !controller.signal.aborted) {
+        setLoading(false)
+      }
     }
-  }
+  }, [])
 
   useEffect(() => {
     if (!open) {
+      abortControllerRef.current?.abort()
+      abortControllerRef.current = null
+      requestIdRef.current += 1
+      clearCopyTimer()
+      setCopied(false)
       return
     }
+    clearCopyTimer()
     setCopied(false)
     void loadNetworkInfo()
-  }, [open])
+    return () => {
+      abortControllerRef.current?.abort()
+      abortControllerRef.current = null
+      requestIdRef.current += 1
+      clearCopyTimer()
+    }
+  }, [open, loadNetworkInfo, clearCopyTimer])
 
   useEffect(() => {
     if (!open) {
@@ -86,18 +130,27 @@ export function QrConnectModal({ open, onClose, targetPath }: QrConnectModalProp
     }
     try {
       await navigator.clipboard.writeText(activeUrl)
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 2000)
+      markCopied()
     } catch {
       // Fallback for non-HTTPS LAN origins where navigator.clipboard may be restricted
       const input = document.createElement('input')
       input.value = activeUrl
+      input.readOnly = true
+      input.style.position = 'fixed'
+      input.style.opacity = '0'
+      input.style.left = '-9999px'
       document.body.appendChild(input)
-      input.select()
-      document.execCommand('copy')
-      input.remove()
-      setCopied(true)
-      window.setTimeout(() => setCopied(false), 2000)
+      try {
+        input.focus()
+        input.select()
+        input.setSelectionRange(0, input.value.length)
+        const ok = document.execCommand('copy')
+        if (ok) {
+          markCopied()
+        }
+      } finally {
+        input.remove()
+      }
     }
   }
 
