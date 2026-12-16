@@ -1,42 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { RefreshCw } from 'lucide-react'
-import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router-dom'
+import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
 import { api, ApiError, setOnUnauthorized } from './api/client'
 import { Layout } from './components/Layout'
 import { PasscodeGate } from './components/PasscodeGate'
 import { PatientsPage } from './pages/PatientsPage'
+import { SettingsPage } from './pages/SettingsPage'
 import { StudiesPage } from './pages/StudiesPage'
 import { StudySchemaPage } from './pages/StudySchemaPage'
+import { VisitWorkspacePage } from './pages/VisitWorkspacePage'
 
 type AuthState = 'checking' | 'authenticated' | 'locked' | 'error'
-
-function VisitPlaceholder() {
-  return (
-    <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-xs">
-      <h1 className="text-xl font-semibold text-slate-900">访视采集工作台</h1>
-      <p className="mt-2 text-sm text-slate-500">
-        影像脱敏上传、AI 结构化抽取与人工核对视图即将接入。
-      </p>
-      <Link
-        to="/"
-        className="mt-4 inline-flex rounded-xl border border-slate-200 px-4 py-2 text-sm font-medium text-slate-700 hover:bg-slate-50"
-      >
-        返回课题列表
-      </Link>
-    </div>
-  )
-}
-
-function SettingsPlaceholder() {
-  return (
-    <div className="rounded-2xl border border-slate-200 bg-white p-8 text-center shadow-xs">
-      <h1 className="text-xl font-semibold text-slate-900">系统设置</h1>
-      <p className="mt-2 text-sm text-slate-500">
-        模型配置、图像压缩与访问口令设置页面即将接入。
-      </p>
-    </div>
-  )
-}
 
 export default function App() {
   const [authState, setAuthState] = useState<AuthState>('checking')
@@ -139,8 +113,8 @@ export default function App() {
           <Route path="/" element={<StudiesPage />} />
           <Route path="/studies/:studyId/patients" element={<PatientsPage />} />
           <Route path="/studies/:studyId/schema" element={<StudySchemaPage />} />
-          <Route path="/visits/:visitId" element={<VisitPlaceholder />} />
-          <Route path="/settings" element={<SettingsPlaceholder />} />
+          <Route path="/visits/:visitId" element={<VisitWorkspacePage />} />
+          <Route path="/settings" element={<SettingsPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>
