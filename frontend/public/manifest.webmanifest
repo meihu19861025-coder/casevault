@@ -1,0 +1,18 @@
+{
+  "name": "CaseVault · 病例采集助手",
+  "short_name": "CaseVault",
+  "description": "本地优先的临床病例影像结构化采集与 eCRF 核对工具",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f766e",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
