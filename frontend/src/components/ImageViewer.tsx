@@ -29,6 +29,11 @@ export interface ImageViewerProps {
 const MIN_ZOOM = 0.5
 const MAX_ZOOM = 3
 const ZOOM_STEP = 0.25
+const WHEEL_ZOOM_STEP = 0.15
+
+function clampZoom(value: number): number {
+  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(value.toFixed(2))))
+}
 
 const OCR_STATUS_CONFIG: Record<
   OcrStatus,
@@ -73,6 +78,11 @@ export function ImageViewer({
   const [actionError, setActionError] = useState('')
 
   const mountedRef = useRef(true)
+  const viewportRef = useRef<HTMLDivElement | null>(null)
+  const zoomRef = useRef(zoom)
+  zoomRef.current = zoom
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map())
+  const pinchStartRef = useRef<{ distance: number; zoom: number } | null>(null)
   const panStartRef = useRef<{
     pointerId: number
     startX: number
@@ -96,12 +106,36 @@ export function ImageViewer({
   // Reset viewer state when switching images
   useEffect(() => {
     setZoom(1)
+    zoomRef.current = 1
     setRotation(0)
     setPan({ x: 0, y: 0 })
     setShowRawResponse(false)
     setConfirmDeleteId(null)
     setActionError('')
     panStartRef.current = null
+    pinchStartRef.current = null
+    activePointersRef.current.clear()
+  }, [activeId])
+
+  useEffect(() => {
+    const viewport = viewportRef.current
+    if (!viewport) {
+      return
+    }
+    const handleWheel = (event: WheelEvent) => {
+      event.preventDefault()
+      const delta = event.deltaY < 0 ? WHEEL_ZOOM_STEP : -WHEEL_ZOOM_STEP
+      const next = clampZoom(zoomRef.current + delta)
+      zoomRef.current = next
+      setZoom(next)
+      if (next <= 1) {
+        setPan({ x: 0, y: 0 })
+      }
+    }
+    viewport.addEventListener('wheel', handleWheel, { passive: false })
+    return () => {
+      viewport.removeEventListener('wheel', handleWheel)
+    }
   }, [activeId])
 
   if (!active) {
@@ -124,22 +158,25 @@ export function ImageViewer({
   const isDeleting = deletingId === active.id
   const hasRawResponse = Boolean(active.raw_ai_response && active.raw_ai_response.trim())
 
+  const applyZoom = (nextRaw: number) => {
+    const next = clampZoom(nextRaw)
+    zoomRef.current = next
+    setZoom(next)
+    if (next <= 1) {
+      setPan({ x: 0, y: 0 })
+    }
+  }
+
   const handleZoomOut = () => {
-    setZoom((prev) => {
-      const next = Math.max(MIN_ZOOM, Number((prev - ZOOM_STEP).toFixed(2)))
-      if (next <= 1) {
-        setPan({ x: 0, y: 0 })
-      }
-      return next
-    })
+    applyZoom(zoomRef.current - ZOOM_STEP)
   }
 
   const handleZoomIn = () => {
-    setZoom((prev) => Math.min(MAX_ZOOM, Number((prev + ZOOM_STEP).toFixed(2))))
+    applyZoom(zoomRef.current + ZOOM_STEP)
   }
 
   const handleZoomReset = () => {
-    setZoom(1)
+    applyZoom(1)
     setPan({ x: 0, y: 0 })
   }
 
@@ -188,9 +225,6 @@ export function ImageViewer({
   }
 
   const handleViewportPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (zoom <= 1) {
-      return
-    }
     if (event.pointerType === 'mouse' && event.button !== 0) {
       return
     }
@@ -199,6 +233,25 @@ export function ImageViewer({
     } catch {
       // Ignore capture errors
     }
+
+    activePointersRef.current.set(event.pointerId, {
+      x: event.clientX,
+      y: event.clientY,
+    })
+
+    if (activePointersRef.current.size === 2) {
+      panStartRef.current = null
+      const [p1, p2] = Array.from(activePointersRef.current.values())
+      const distance = Math.hypot(p2.x - p1.x, p2.y - p1.y)
+      pinchStartRef.current = { distance, zoom: zoomRef.current }
+      return
+    }
+
+    if (activePointersRef.current.size > 2 || zoomRef.current <= 1) {
+      panStartRef.current = null
+      return
+    }
+
     panStartRef.current = {
       pointerId: event.pointerId,
       startX: event.clientX,
@@ -209,6 +262,27 @@ export function ImageViewer({
   }
 
   const handleViewportPointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (activePointersRef.current.has(event.pointerId)) {
+      activePointersRef.current.set(event.pointerId, {
+        x: event.clientX,
+        y: event.clientY,
+      })
+    }
+
+    if (activePointersRef.current.size === 2) {
+      const [p1, p2] = Array.from(activePointersRef.current.values())
+      const currentDist = Math.hypot(p2.x - p1.x, p2.y - p1.y)
+      if (!pinchStartRef.current) {
+        panStartRef.current = null
+        pinchStartRef.current = { distance: currentDist, zoom: zoomRef.current }
+        return
+      }
+      if (pinchStartRef.current.distance > 0) {
+        applyZoom(pinchStartRef.current.zoom * (currentDist / pinchStartRef.current.distance))
+      }
+      return
+    }
+
     const start = panStartRef.current
     if (!start || start.pointerId !== event.pointerId) {
       return
@@ -220,6 +294,10 @@ export function ImageViewer({
   }
 
   const handleViewportPointerEnd = (event: ReactPointerEvent<HTMLDivElement>) => {
+    activePointersRef.current.delete(event.pointerId)
+    if (activePointersRef.current.size < 2) {
+      pinchStartRef.current = null
+    }
     if (panStartRef.current?.pointerId === event.pointerId) {
       panStartRef.current = null
     }
@@ -396,7 +474,7 @@ export function ImageViewer({
       )}
 
       {/* OCR Failed Banner */}
-      {active.ocr_status === 'failed' && active.ocr_error && (
+      {active.ocr_status === 'failed' && (
         <div
           role="alert"
           className="border-b border-rose-200 bg-rose-50/90 px-3 py-2.5 text-xs text-rose-800"
@@ -406,7 +484,9 @@ export function ImageViewer({
               <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
               <div className="min-w-0">
                 <p className="font-semibold text-rose-900">AI 提取失败</p>
-                <p className="mt-0.5 break-words text-rose-700">{active.ocr_error}</p>
+                <p className="mt-0.5 break-words text-rose-700">
+                  {active.ocr_error?.trim() || '提取失败，请点击重试'}
+                </p>
               </div>
             </div>
 
@@ -437,12 +517,13 @@ export function ImageViewer({
 
       {/* Main Image Viewport */}
       <div
+        ref={viewportRef}
         onPointerDown={handleViewportPointerDown}
         onPointerMove={handleViewportPointerMove}
         onPointerUp={handleViewportPointerEnd}
         onPointerCancel={handleViewportPointerEnd}
-        className={`relative flex h-[360px] items-center justify-center overflow-hidden bg-slate-900/95 p-3 sm:h-[460px] ${
-          zoom > 1 ? 'cursor-grab touch-none active:cursor-grabbing' : ''
+        className={`relative flex h-[360px] touch-none items-center justify-center overflow-hidden bg-slate-900/95 p-3 sm:h-[460px] ${
+          zoom > 1 ? 'cursor-grab active:cursor-grabbing' : ''
         }`}
       >
         <img
