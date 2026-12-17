@@ -15,6 +15,7 @@ __pycache__/
 # Node / Frontend
 node_modules/
 frontend/dist/
+*.tsbuildinfo
 
 # Environment & OS
 .env
