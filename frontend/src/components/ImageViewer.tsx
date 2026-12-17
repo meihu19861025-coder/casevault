@@ -24,6 +24,7 @@ export interface ImageViewerProps {
   onExtractSingle: (id: number) => Promise<void>
   onDeleteImage: (id: number) => Promise<void>
   extractingIds: number[]
+  isAnyExtracting?: boolean
 }
 
 const MIN_ZOOM = 0.5
@@ -68,6 +69,7 @@ export function ImageViewer({
   onExtractSingle,
   onDeleteImage,
   extractingIds,
+  isAnyExtracting = false,
 }: ImageViewerProps) {
   const [zoom, setZoom] = useState(1)
   const [rotation, setRotation] = useState(0)
@@ -187,7 +189,7 @@ export function ImageViewer({
   }
 
   const handleExtractClick = async () => {
-    if (isExtracting || isDeleting) {
+    if (isExtracting || isAnyExtracting || isDeleting) {
       return
     }
     setActionError('')
@@ -405,7 +407,12 @@ export function ImageViewer({
           <button
             type="button"
             onClick={() => void handleExtractClick()}
-            disabled={isExtracting || isDeleting}
+            disabled={isExtracting || isAnyExtracting || isDeleting}
+            title={
+              !isExtracting && isAnyExtracting
+                ? '当前有其他影像正在提取中，请稍候'
+                : undefined
+            }
             className="inline-flex items-center gap-1 rounded-lg bg-teal-600 px-2.5 py-1 text-xs font-medium text-white shadow-2xs transition hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {isExtracting ? (

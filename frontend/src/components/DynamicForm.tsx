@@ -17,12 +17,16 @@ export interface DynamicFormProps {
   valuesMap: Record<string, FieldValueRecord>
   images: VisitImage[]
   onJumpToImage: (imageId: number) => void
-  onSaveValues: (updates: Array<{ field_id: number; value: unknown }>) => Promise<void>
+  onSaveValues: (
+    updates: Array<{ field_id: number; value: string | string[] }>,
+  ) => Promise<void>
   onResolveConflict: (
     fieldId: number,
     action: 'accept_conflict' | 'keep_current',
   ) => Promise<void>
 }
+
+const NUMBER_INPUT_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/
 
 function parseMultiselect(raw: unknown): string[] {
   if (Array.isArray(raw)) {
@@ -48,7 +52,7 @@ function parseMultiselect(raw: unknown): string[] {
     // Fallback for comma-separated values
   }
   return trimmed
-    .split(/[，,;；]/)
+    .split(/[，,;；、|\n/]+/)
     .map((item) => item.trim())
     .filter((item) => item.length > 0)
 }
@@ -105,6 +109,7 @@ export function DynamicForm({
   const [draft, setDraft] = useState<Record<number, string>>(() => serverValues)
   const prevServerValuesRef = useRef<Record<number, string>>(serverValues)
   const acceptedConflictFieldRef = useRef<number | null>(null)
+  const savedFieldIdsRef = useRef<Set<number>>(new Set())
   const mountedRef = useRef(true)
   const savedTimerRef = useRef<number | null>(null)
 
@@ -133,6 +138,10 @@ export function DynamicForm({
     const prevServer = prevServerValuesRef.current
     const acceptedFieldId = acceptedConflictFieldRef.current
     acceptedConflictFieldRef.current = null
+    const savedFieldIds = savedFieldIdsRef.current
+    if (savedFieldIds.size > 0) {
+      savedFieldIdsRef.current = new Set()
+    }
 
     setDraft((prevDraft) => {
       const nextDraft: Record<number, string> = {}
@@ -149,7 +158,7 @@ export function DynamicForm({
 
         const isFieldDirtyLocally = hadPrev && currentDraftVal !== prevSrvVal
 
-        if (fid === acceptedFieldId) {
+        if (fid === acceptedFieldId || savedFieldIds.has(fid)) {
           nextDraft[fid] = nextVal
           if (currentDraftVal !== nextVal) {
             changed = true
@@ -233,18 +242,48 @@ export function DynamicForm({
     if (!dirty || saving || resolvingFieldId !== null) {
       return
     }
-    setSaving(true)
     setSaveError('')
 
-    const updates = dirtyFields.map((field) => {
+    const updates: Array<{ field_id: number; value: string | string[] }> = []
+    for (const field of dirtyFields) {
       const raw = draft[field.id] ?? ''
-      const value =
-        field.field_type === 'multiselect' ? parseMultiselect(raw) : raw
-      return {
-        field_id: field.id,
-        value,
+      if (field.field_type === 'multiselect') {
+        updates.push({
+          field_id: field.id,
+          value: parseMultiselect(raw),
+        })
+        continue
       }
-    })
+      if (field.field_type === 'number') {
+        const trimmed = raw.trim()
+        if (
+          trimmed &&
+          (!NUMBER_INPUT_RE.test(trimmed) || !Number.isFinite(Number(trimmed)))
+        ) {
+          setSaveError(`字段「${field.label}」请输入有效的数值`)
+          return
+        }
+        updates.push({
+          field_id: field.id,
+          value: trimmed,
+        })
+        continue
+      }
+      if (field.field_type === 'text' || field.field_type === 'textarea') {
+        updates.push({
+          field_id: field.id,
+          value: raw.trim(),
+        })
+        continue
+      }
+      updates.push({
+        field_id: field.id,
+        value: raw,
+      })
+    }
+
+    setSaving(true)
+    savedFieldIdsRef.current = new Set(updates.map((item) => item.field_id))
 
     try {
       await onSaveValues(updates)
@@ -267,6 +306,7 @@ export function DynamicForm({
         savedTimerRef.current = null
       }, 4000)
     } catch (err) {
+      savedFieldIdsRef.current = new Set()
       if (mountedRef.current) {
         setSaveError(getErrorMessage(err, '保存修改失败，请重试'))
       }
@@ -424,7 +464,7 @@ export function DynamicForm({
                   : 'border-slate-200 bg-slate-50/40'
 
               const inputBaseClass =
-                'w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:ring-2 focus:ring-teal-500/20 focus:outline-none'
+                'w-full rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-teal-600 focus:ring-2 focus:ring-teal-500/20 focus:outline-none disabled:cursor-not-allowed disabled:bg-slate-100 disabled:text-slate-500'
 
               const fieldInputId = `crf-field-${field.id}`
 
@@ -479,6 +519,7 @@ export function DynamicForm({
                     <textarea
                       id={fieldInputId}
                       rows={3}
+                      disabled={saving}
                       value={currentValue}
                       onChange={(e) => handleFieldChange(field.id, e.target.value)}
                       placeholder={field.ai_hint || `请输入${field.label}`}
@@ -489,13 +530,14 @@ export function DynamicForm({
                   {field.field_type === 'select' && (
                     <select
                       id={fieldInputId}
+                      disabled={saving}
                       value={currentValue}
                       onChange={(e) => handleFieldChange(field.id, e.target.value)}
                       className={inputBaseClass}
                     >
                       <option value="">请选择...</option>
-                      {field.options.map((opt) => (
-                        <option key={opt} value={opt}>
+                      {field.options.map((opt, idx) => (
+                        <option key={`${opt}-${idx}`} value={opt}>
                           {opt}
                         </option>
                       ))}
@@ -525,15 +567,16 @@ export function DynamicForm({
                     }
                     return (
                       <div className="flex flex-wrap gap-2">
-                        {allPills.map(({ value: opt, isExtra }) => {
+                        {allPills.map(({ value: opt, isExtra }, idx) => {
                           const isSelected = selected.includes(opt)
                           return (
                             <button
-                              key={opt}
+                              key={`${opt}-${idx}`}
                               type="button"
+                              disabled={saving}
                               onClick={() => handleToggleMultiselect(field.id, opt)}
                               aria-pressed={isSelected}
-                              className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-medium transition ${
+                              className={`inline-flex items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-60 ${
                                 isSelected
                                   ? 'border-teal-600 bg-teal-600 text-white shadow-2xs'
                                   : 'border-slate-200 bg-white text-slate-700 hover:border-teal-300 hover:bg-teal-50/60'
@@ -552,6 +595,7 @@ export function DynamicForm({
                     <input
                       id={fieldInputId}
                       type="date"
+                      disabled={saving}
                       value={currentValue}
                       onChange={(e) => handleFieldChange(field.id, e.target.value)}
                       className={inputBaseClass}
@@ -564,6 +608,7 @@ export function DynamicForm({
                         id={fieldInputId}
                         type="text"
                         inputMode="decimal"
+                        disabled={saving}
                         value={currentValue}
                         onChange={(e) => handleFieldChange(field.id, e.target.value)}
                         placeholder={field.ai_hint || '请输入数值'}
@@ -581,6 +626,7 @@ export function DynamicForm({
                     <input
                       id={fieldInputId}
                       type="text"
+                      disabled={saving}
                       value={currentValue}
                       onChange={(e) => handleFieldChange(field.id, e.target.value)}
                       placeholder={field.ai_hint || `请输入${field.label}`}

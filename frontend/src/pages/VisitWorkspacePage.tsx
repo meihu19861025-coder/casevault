@@ -27,7 +27,6 @@ import { Link, useParams } from 'react-router-dom'
 import { api, getErrorMessage } from '../api/client'
 import type {
   ExtractResponse,
-  ValueUpdateItem,
   VisitDetailResponse,
   VisitStatus,
 } from '../api/types'
@@ -152,6 +151,7 @@ export function VisitWorkspacePage() {
     async (options?: {
       silent?: boolean
       preferredImageId?: number | null
+      rethrow?: boolean
     }) => {
       if (!isValidId) {
         setLoading(false)
@@ -198,6 +198,9 @@ export function VisitWorkspacePage() {
           reqId !== loadReqIdRef.current ||
           routeVer !== routeVersionRef.current
         ) {
+          if (options?.rethrow) {
+            throw err
+          }
           return
         }
         const msg = getErrorMessage(err, '加载访视详情失败')
@@ -205,6 +208,9 @@ export function VisitWorkspacePage() {
           setLoadError(msg)
         } else {
           setActionError(msg)
+        }
+        if (options?.rethrow) {
+          throw err
         }
       } finally {
         if (
@@ -307,15 +313,26 @@ export function VisitWorkspacePage() {
   }
 
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
-    const picked = event.target.files ? filterImageFiles(event.target.files) : []
+    const files = event.target.files ? Array.from(event.target.files) : []
     event.target.value = ''
+    if (files.length === 0) {
+      return
+    }
+    const picked = filterImageFiles(files)
     if (picked.length === 0) {
+      setActionError('请选择图片文件（支持 JPG、PNG、WebP 等格式）')
       return
     }
     handleOpenFiles(picked)
   }
 
+  const hasFilesData = (event: DragEvent<HTMLDivElement>): boolean =>
+    Array.from(event.dataTransfer?.types ?? []).includes('Files')
+
   const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!hasFilesData(event)) {
+      return
+    }
     event.preventDefault()
     event.stopPropagation()
     dragCounterRef.current += 1
@@ -323,11 +340,17 @@ export function VisitWorkspacePage() {
   }
 
   const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!hasFilesData(event)) {
+      return
+    }
     event.preventDefault()
     event.stopPropagation()
   }
 
   const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!hasFilesData(event)) {
+      return
+    }
     event.preventDefault()
     event.stopPropagation()
     dragCounterRef.current = Math.max(0, dragCounterRef.current - 1)
@@ -363,12 +386,16 @@ export function VisitWorkspacePage() {
     if (!mountedRef.current || routeVer !== routeVersionRef.current) {
       return
     }
-    setPendingFiles([])
     setActionError('')
     await loadDetail({
       silent: true,
       preferredImageId: uploaded[0]?.id ?? null,
+      rethrow: true,
     })
+    if (!mountedRef.current || routeVer !== routeVersionRef.current) {
+      return
+    }
+    setPendingFiles([])
   }
 
   const runExtraction = async (imageIds: number[]) => {
@@ -419,18 +446,22 @@ export function VisitWorkspacePage() {
     if (!mountedRef.current || routeVer !== routeVersionRef.current) {
       return
     }
-    await loadDetail({ silent: true, preferredImageId: nextPreferred })
+    await loadDetail({
+      silent: true,
+      preferredImageId: nextPreferred,
+      rethrow: true,
+    })
   }
 
   const handleSaveValues = async (
-    updates: Array<{ field_id: number; value: unknown }>,
+    updates: Array<{ field_id: number; value: string | string[] }>,
   ) => {
     const routeVer = routeVersionRef.current
-    await api.updateVisitValues(numericVisitId, updates as ValueUpdateItem[])
+    await api.updateVisitValues(numericVisitId, updates)
     if (!mountedRef.current || routeVer !== routeVersionRef.current) {
       return
     }
-    await loadDetail({ silent: true })
+    await loadDetail({ silent: true, rethrow: true })
   }
 
   const handleResolveConflict = async (
@@ -442,7 +473,7 @@ export function VisitWorkspacePage() {
     if (!mountedRef.current || routeVer !== routeVersionRef.current) {
       return
     }
-    await loadDetail({ silent: true })
+    await loadDetail({ silent: true, rethrow: true })
   }
 
   const applyVisitStatus = async (nextStatus: VisitStatus) => {
@@ -808,12 +839,14 @@ export function VisitWorkspacePage() {
             }}
             onDeleteImage={handleDeleteImage}
             extractingIds={extractingIds}
+            isAnyExtracting={isExtracting}
           />
         </div>
 
         {/* Right Panel: Dynamic CRF Form */}
         <div className={mobileTab === 'form' ? 'block' : 'hidden lg:block'}>
           <DynamicForm
+            key={detail.visit.id}
             fields={detail.fields}
             valuesMap={detail.values}
             images={detail.images}
@@ -875,6 +908,7 @@ export function VisitWorkspacePage() {
             <div className="mt-6 flex items-center justify-end gap-2">
               <button
                 type="button"
+                autoFocus
                 disabled={updatingStatus}
                 onClick={() => setConfirmVerifyOpen(false)}
                 className="rounded-xl border border-slate-200 bg-white px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-60"

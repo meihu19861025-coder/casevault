@@ -110,6 +110,7 @@ export function SettingsPage() {
 
   const mountedRef = useRef(true)
   const reqIdRef = useRef(0)
+  const testAiReqIdRef = useRef(0)
   const networkReqIdRef = useRef(0)
   const networkAbortRef = useRef<AbortController | null>(null)
   const copyTimerRef = useRef<number | null>(null)
@@ -193,6 +194,7 @@ export function SettingsPage() {
     return () => {
       mountedRef.current = false
       reqIdRef.current += 1
+      testAiReqIdRef.current += 1
       networkReqIdRef.current += 1
       networkAbortRef.current?.abort()
       networkAbortRef.current = null
@@ -215,7 +217,7 @@ export function SettingsPage() {
 
   const handleSave = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (saving || disablingPasscode) {
+    if (saving || disablingPasscode || testingAi) {
       return
     }
 
@@ -290,7 +292,7 @@ export function SettingsPage() {
   }
 
   const handleDisablePasscode = async () => {
-    if (saving || disablingPasscode || !settings?.has_access_passcode) {
+    if (saving || disablingPasscode || testingAi || !settings?.has_access_passcode) {
       return
     }
     const reqId = ++reqIdRef.current
@@ -322,10 +324,10 @@ export function SettingsPage() {
   }
 
   const handleTestAi = async () => {
-    if (testingAi) {
+    if (testingAi || saving || disablingPasscode) {
       return
     }
-    const reqId = ++reqIdRef.current
+    const reqId = ++testAiReqIdRef.current
     setTestingAi(true)
     setTestResult(null)
     setFeedback(null)
@@ -341,19 +343,19 @@ export function SettingsPage() {
 
     try {
       const res = await api.testAiConnection(payload)
-      if (!mountedRef.current || reqId !== reqIdRef.current) {
+      if (!mountedRef.current || reqId !== testAiReqIdRef.current) {
         return
       }
       setTestResult(res)
     } catch (err) {
-      if (mountedRef.current && reqId === reqIdRef.current) {
+      if (mountedRef.current && reqId === testAiReqIdRef.current) {
         setFeedback({
           type: 'err',
           text: getErrorMessage(err, 'AI 连通性测试失败'),
         })
       }
     } finally {
-      if (mountedRef.current && reqId === reqIdRef.current) {
+      if (mountedRef.current && reqId === testAiReqIdRef.current) {
         setTestingAi(false)
       }
     }
@@ -389,6 +391,9 @@ export function SettingsPage() {
 
     try {
       await navigator.clipboard.writeText(activeNetworkUrl)
+      if (!mountedRef.current) {
+        return
+      }
       markCopied()
     } catch {
       const input = document.createElement('input')
@@ -398,15 +403,27 @@ export function SettingsPage() {
       input.style.opacity = '0'
       input.style.left = '-9999px'
       document.body.appendChild(input)
+      let copied = false
       try {
         input.focus()
         input.select()
         input.setSelectionRange(0, input.value.length)
-        if (document.execCommand('copy')) {
-          markCopied()
-        }
+        copied = document.execCommand('copy')
+      } catch {
+        copied = false
       } finally {
         input.remove()
+      }
+      if (!mountedRef.current) {
+        return
+      }
+      if (copied) {
+        markCopied()
+      } else {
+        setFeedback({
+          type: 'err',
+          text: '自动复制失败，请手动选中访问地址后复制。',
+        })
       }
     }
   }
@@ -602,7 +619,7 @@ export function SettingsPage() {
                 </div>
                 <button
                   type="button"
-                  disabled={testingAi}
+                  disabled={testingAi || saving || disablingPasscode}
                   onClick={() => void handleTestAi()}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-teal-200 bg-white px-3.5 py-2 text-xs font-medium text-teal-700 transition hover:bg-teal-50 disabled:cursor-not-allowed disabled:opacity-60"
                 >
@@ -718,7 +735,7 @@ export function SettingsPage() {
               {settings?.has_access_passcode && (
                 <button
                   type="button"
-                  disabled={disablingPasscode || saving}
+                  disabled={disablingPasscode || saving || testingAi}
                   onClick={() => void handleDisablePasscode()}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 transition hover:bg-rose-100 disabled:opacity-60"
                 >
@@ -772,7 +789,7 @@ export function SettingsPage() {
           <div className="flex justify-end">
             <button
               type="submit"
-              disabled={saving || disablingPasscode}
+              disabled={saving || disablingPasscode || testingAi}
               className="inline-flex items-center gap-2 rounded-xl bg-teal-600 px-5 py-2.5 text-sm font-medium text-white shadow-xs transition hover:bg-teal-700 disabled:cursor-not-allowed disabled:opacity-60"
             >
               {saving ? (
