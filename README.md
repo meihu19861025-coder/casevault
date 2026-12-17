@@ -64,5 +64,5 @@ $env:CASEVAULT_DATA_DIR = "D:\CaseVaultData"
 .\.venv\Scripts\python.exe -m pytest backend\tests -v
 
 # 前端类型检查与生产构建
-cd frontend; npx tsc --noEmit; npm run build; cd ..
+cd frontend; npx tsc -p tsconfig.app.json --noEmit; npm run build; cd ..
 ```
